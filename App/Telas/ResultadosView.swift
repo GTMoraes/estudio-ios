@@ -244,7 +244,8 @@ struct DetalheView: View {
                                 LinhaArquivo(url: item.url(nome), aviso: $aviso)
                             }
                         }
-                        if item.tipo == .transcricao, let t = texto {
+                        // lote de transcrição: vários .txt, a prévia de um só confundiria
+                        if item.tipo == .transcricao, item.arquivos.filter({ $0.hasSuffix(".txt") }).count == 1, let t = texto {
                             Cartao(titulo: "Texto", icone: "text.quote") {
                                 CaixaTexto(texto: t) { UIPasteboard.general.string = t; aviso = "Texto copiado." }
                             }

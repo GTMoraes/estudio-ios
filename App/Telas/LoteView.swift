@@ -1,7 +1,8 @@
 import SwiftUI
 
-/// Vários áudios/vídeos de uma vez: ajustes do lote (valem para todos), lista dos vídeos
+/// Vários áudios/vídeos de uma vez. Converter: ajustes do lote (valem para todos), lista dos vídeos
 /// (cada um pode ter ajustes próprios, com trecho) e um trabalho só com a galeria no fim.
+/// Transcrever: um trabalho só, com o .txt e o .srt de cada arquivo.
 struct PainelLoteVideos: View {
     @Environment(Estudio.self) private var estudio
     let arquivos: [URL]
@@ -16,6 +17,14 @@ struct PainelLoteVideos: View {
     @State private var padrao = PadraoNome.ler(.conversao)
     @State private var editorUnir: AberturaEditor?
     @State private var versaoLote = 0         // recria o painel do lote quando "Aplicar a todos" muda os ajustes
+    @State private var acao: Acao = .converter
+    @State private var idioma = UserDefaults.standard.string(forKey: "idioma") ?? "pt"
+    @State private var padraoTrans = PadraoNome.ler(.transcricao)
+
+    enum Acao: String, CaseIterable, Identifiable {
+        case converter = "Converter", transcrever = "Transcrever"
+        var id: String { rawValue }
+    }
 
     struct Editado: Identifiable { let id: URL }
 
@@ -35,10 +44,12 @@ struct PainelLoteVideos: View {
             } else {
                 HStack { ProgressView(); Text("Lendo os arquivos…").foregroundStyle(Tema.texto2) }
             }
-            Text("Os ajustes abaixo valem para todos. Toque num vídeo da lista para ajustar só ele (inclusive o trecho).")
-                .font(.footnote).foregroundStyle(Tema.texto2)
             let videos = validos.filter { infos[$0]?.temVideo == true }
-            if carregados && videos.count >= 2 {
+            if acao == .converter {
+                Text("Os ajustes abaixo valem para todos. Toque num vídeo da lista para ajustar só ele (inclusive o trecho).")
+                    .font(.footnote).foregroundStyle(Tema.texto2)
+            }
+            if acao == .converter && carregados && videos.count >= 2 {
                 Button { editorUnir = AberturaEditor(fontes: videos, nomes: videos.map { $0.lastPathComponent }) } label: {
                     Label("Unir no editor", systemImage: "rectangle.stack.badge.plus").frame(maxWidth: .infinity).padding(.vertical, 4)
                 }
@@ -48,6 +59,71 @@ struct PainelLoteVideos: View {
         .task { await carregar() }
         .fullScreenCover(item: $editorUnir) { e in EditorVideoView(aberto: e) { fechar() } }
 
+        Picker("O que fazer", selection: $acao) {
+            ForEach(Acao.allCases) { Text($0.rawValue).tag($0) }
+        }
+        .pickerStyle(.segmented)
+
+        if acao == .transcrever {
+            painelTranscrever
+        } else {
+            painelConverter
+        }
+    }
+
+    // MARK: transcrever
+
+    @ViewBuilder private var painelTranscrever: some View {
+        Cartao(titulo: "Transcrever", icone: "text.quote") {
+            Picker("Idioma", selection: $idioma) {
+                Text("Português").tag("pt")
+                Text("Detectar").tag("auto")
+            }
+            .pickerStyle(.segmented)
+            Text("Roda no Neural Engine do iPhone, sem internet, um arquivo por vez. Cada um sai com o seu texto (.txt) e a sua legenda com tempos (.srt), todos no mesmo resultado.")
+                .font(.footnote).foregroundStyle(Tema.texto2)
+        }
+
+        Cartao(titulo: "Arquivos", icone: "list.bullet") {
+            ForEach(arquivos, id: \.self) { u in linha(u) }
+        }
+
+        CartaoNomeSaida(padrao: $padraoTrans, previa: previaTranscricao,
+                        nota: "Vale para todos: {nome} é o nome de cada arquivo; {data} e {datahora}, quando cada um foi gravado. Nomes repetidos ganham (2), (3)…")
+
+        Cartao {
+            if !erros.isEmpty {
+                Label("\(erros.count) arquivo(s) não abriram e ficam de fora.", systemImage: "exclamationmark.triangle.fill")
+                    .font(.footnote).foregroundStyle(.yellow)
+            }
+            BotaoPrincipal(titulo: "Transcrever \(validos.count) \(validos.count == 1 ? "arquivo" : "arquivos")",
+                           icone: "text.badge.checkmark", desativado: !carregados || validos.isEmpty) {
+                transcrever()
+            }
+        }
+    }
+
+    private var previaTranscricao: [String] {
+        validos.prefix(3).map { u in
+            let b = PadraoNome.base(u.lastPathComponent, padrao: padraoTrans, data: datas[u] ?? Date())
+            return "\(u.lastPathComponent) → \(b).txt / .srt"
+        } + (validos.count > 3 ? ["…"] : [])
+    }
+
+    private func transcrever() {
+        let midias = validos.map { u in
+            Estudio.MidiaParaTranscrever(url: u, nome: u.lastPathComponent, data: datas[u] ?? Date())
+        }
+        PadraoNome.gravar(padraoTrans, .transcricao)
+        estudio.transcreverLote(midias, idioma: idioma, padrao: padraoTrans)
+        // os que não abriram não vão junto: apaga
+        erros.keys.forEach { try? FileManager.default.removeItem(at: $0) }
+        fechar()
+    }
+
+    // MARK: converter
+
+    @ViewBuilder private var painelConverter: some View {
         PainelConverter(arquivo: referencia, nome: referencia.lastPathComponent, fechar: fechar,
                         modo: .lote, inicial: lote, mudou: { lote = $0 })
             .id(versaoLote)
@@ -87,7 +163,7 @@ struct PainelLoteVideos: View {
     // MARK: lista
 
     @ViewBuilder private func linha(_ u: URL) -> some View {
-        Button { if infos[u] != nil { editando = Editado(id: u) } } label: {
+        Button { if acao == .converter && infos[u] != nil { editando = Editado(id: u) } } label: {
             HStack(spacing: 12) {
                 MiniaturaVideo(url: u).frame(width: 56, height: 56)
                 VStack(alignment: .leading, spacing: 3) {
@@ -97,7 +173,7 @@ struct PainelLoteVideos: View {
                     } else if let i = infos[u] {
                         Text(i.resumo).font(.caption).foregroundStyle(Tema.texto2).lineLimit(1)
                     }
-                    if let p = proprios[u] {
+                    if acao == .converter, let p = proprios[u] {
                         HStack(spacing: 6) {
                             Label("Ajustes próprios", systemImage: "slider.horizontal.3")
                             if p.opcoes.inicio != nil || p.opcoes.fim != nil {
@@ -108,7 +184,9 @@ struct PainelLoteVideos: View {
                     }
                 }
                 Spacer(minLength: 0)
-                Image(systemName: "chevron.right").font(.caption).foregroundStyle(Tema.texto2)
+                if acao == .converter {
+                    Image(systemName: "chevron.right").font(.caption).foregroundStyle(Tema.texto2)
+                }
             }
             .contentShape(Rectangle())
         }

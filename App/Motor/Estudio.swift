@@ -616,6 +616,7 @@ final class Estudio {
         case .legenda: executarLegenda(id)
         case .edicao: executarEdicao(id)
         case .corte: executarCorte(id)
+        case .loteTranscricao: executarLoteTranscricao(id)
         }
     }
 
@@ -1181,10 +1182,130 @@ final class Estudio {
         }
     }
 
+    // --- lote de transcrição (no iPhone): um trabalho só, com o .txt e o .srt de cada arquivo
+
+    struct MidiaParaTranscrever {
+        var url: URL
+        var nome: String
+        var data: Date
+    }
+
+    func transcreverLote(_ midias: [MidiaParaTranscrever], idioma: String, padrao: String) {
+        guard !midias.isEmpty else { return }
+        let id = novoItem(.transcricao, "\(midias.count) transcrições", nuvem: false, mensagem: "Preparando")
+        var bases: [String] = []
+        var usados = Set<String>()
+        for m in midias {
+            var b = PadraoNome.base(m.nome, padrao: padrao, data: m.data)
+            // dois arquivos com o mesmo nome de saída: numera
+            var n = 2
+            let original = b
+            while usados.contains(b.lowercased()) { b = "\(original) (\(n))"; n += 1 }
+            usados.insert(b.lowercased())
+            bases.append(b)
+        }
+        var r = Retomada(tipo: .loteTranscricao, entradas: [], nome: "\(midias.count) arquivos", idioma: idioma)
+        r.saidas = Array(repeating: nil, count: midias.count)
+        r.falhas = []
+        r.bases = bases
+        r.nomes = midias.map { $0.nome }
+        r.datas = midias.map { $0.data }
+        if prepararTrabalho(id, midias.map { $0.url }, r) { executarLoteTranscricao(id) }
+    }
+
+    /// Transcreve os arquivos do lote um por um. Se o app sair da tela no meio de um, espera voltar
+    /// e refaz aquele; se for fechado, "Continuar" pula os que já ficaram prontos.
+    private func executarLoteTranscricao(_ id: UUID) {
+        guard let r0 = historico.item(id)?.retomada else { return }
+        let total = r0.entradas.count
+        let idioma = r0.idioma ?? "pt"
+        let inicio = Date()
+        rodar(id) {
+            try await self.aguardarVez(id)
+            guard let item = self.historico.item(id) else { return }
+            try FileManager.default.createDirectory(at: item.pasta, withIntermediateDirectories: true)
+            for k in 0..<total {
+                try Task.checkCancellation()
+                guard let r = self.historico.item(id)?.retomada else { return }
+                if let feita = r.saidas?[k] ?? nil, !feita.isEmpty { continue }
+                let u = self.entrada(id, r.entradas[k])
+                let nomeOriginal = r.nomes?[k] ?? r.entradas[k]
+                let base = r.bases?[k] ?? Self.base(nomeOriginal)
+                let titulo = "Transcrevendo \(k + 1) de \(total)"
+                // falhou antes e vai tentar de novo: a mensagem antiga sai do resumo
+                if r.saidas?[k] == "" {
+                    self.historico.atualizar(id) { $0.retomada?.falhas?.removeAll { $0.hasPrefix(nomeOriginal + ":") } }
+                }
+                while true {
+                    let geracao = EstadoApp.shared.geracao
+                    do {
+                        self.etapa(id, titulo, Double(k) / Double(total))
+                        let segs = try await TranscritorLocal.shared.transcrever(
+                            u, modelo: self.modeloLocal, idioma: idioma == "auto" ? nil : idioma
+                        ) { msg, p in
+                            Task { @MainActor in
+                                let fracao = p.map { (Double(k) + $0) / Double(total) }
+                                self.etapa(id, "\(titulo): \(msg)", fracao ?? Double(k) / Double(total))
+                            }
+                        }
+                        let res = Legenda.resultado(segs)
+                        let txt = "\(base).txt"
+                        try res.texto.write(to: item.url(txt), atomically: true, encoding: .utf8)
+                        if let srt = res.srt {
+                            try srt.write(to: item.url("\(base).srt"), atomically: true, encoding: .utf8)
+                        }
+                        self.historico.atualizar(id) { $0.retomada?.saidas?[k] = txt }
+                        break
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        // cancelado, mas o transcritor lançou outro erro: não conta como falha
+                        if Task.isCancelled { self.apagarSobras(id); throw CancellationError() }
+                        if EstadoApp.shared.geracao != geracao {
+                            // saiu da tela no meio deste arquivo: espera voltar e refaz só ele
+                            self.etapa(id, "Pausado: volte ao Estúdio para continuar")
+                            await EstadoApp.shared.aguardarAtivo()
+                            self.apagarSobras(id)
+                            continue
+                        }
+                        self.apagarSobras(id)
+                        let msg = "\(nomeOriginal): \((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)"
+                        self.historico.atualizar(id) {
+                            $0.retomada?.saidas?[k] = ""
+                            $0.retomada?.falhas?.append(msg)
+                        }
+                        break
+                    }
+                }
+            }
+            let fim = self.historico.item(id)?.retomada
+            let txts = (fim?.saidas ?? []).compactMap { $0 }.filter { !$0.isEmpty }
+            let falhas = fim?.falhas ?? []
+            if txts.isEmpty { throw ErroApp(falhas.first ?? "Nenhum arquivo transcrito.") }
+            // duração de todos os prontos (inclusive os feitos antes de um "Continuar")
+            var duracaoTotal = 0.0
+            for (k, n) in (fim?.entradas ?? []).enumerated() {
+                guard let feita = fim?.saidas?[k] ?? nil, !feita.isEmpty else { continue }
+                duracaoTotal += await AudioUtil.duracao(self.entrada(id, n)) ?? 0
+            }
+            var nomes: [String] = []
+            for t in txts {
+                nomes.append(t)
+                let srt = String(t.dropLast(4)) + ".srt"
+                if FileManager.default.fileExists(atPath: item.url(srt).path) { nomes.append(srt) }
+            }
+            self.concluir(id, arquivos: nomes,
+                          resumo: falhas.isEmpty ? nil : "Não transcrevi \(falhas.count): " + falhas.joined(separator: "; "),
+                          inicio: inicio, duracao: duracaoTotal > 0 ? duracaoTotal : nil)
+        }
+    }
+
     /// Apaga da pasta do resultado o que não é saída pronta (arquivo pela metade de uma tentativa).
     private func apagarSobras(_ id: UUID) {
         guard let item = historico.item(id) else { return }
-        let prontos = Set((item.retomada?.saidas ?? []).compactMap { $0 })
+        var prontos = Set((item.retomada?.saidas ?? []).compactMap { $0 })
+        // lote de transcrição: a saída marcada é o .txt; o .srt do mesmo arquivo também fica
+        for n in prontos where n.hasSuffix(".txt") { prontos.insert(String(n.dropLast(4)) + ".srt") }
         let arquivos = (try? FileManager.default.contentsOfDirectory(atPath: item.pasta.path)) ?? []
         for a in arquivos where !prontos.contains(a) {
             try? FileManager.default.removeItem(at: item.pasta.appendingPathComponent(a))

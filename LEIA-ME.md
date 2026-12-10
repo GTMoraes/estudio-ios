@@ -103,6 +103,9 @@ nova do app ou atualizar o iOS (a chave é a pasta do app + a versão do iOS).
 - Um trabalho só (`Estudio.converterLote` / `executarLote`), um vídeo por vez, galeria no resultado,
   informações × original por arquivo (`Item.origensMidia`). Fora da tela: espera voltar e refaz o vídeo
   em andamento. App fechado: "Continuar" pula os prontos.
+- Converter / Transcrever no topo. Transcrever: um trabalho só (`Estudio.transcreverLote` /
+  `executarLoteTranscricao`, retomada `.loteTranscricao`), um arquivo por vez no iPhone, com o `.txt` e o `.srt`
+  de cada um no mesmo resultado; idioma e nome de saída valem para todos. Só no iPhone (sem a nuvem).
 
 ## Google Drive (0.10)
 
@@ -271,6 +274,8 @@ nova do app ou atualizar o iOS (a chave é a pasta do app + a versão do iOS).
   `/api/contas…`; as antigas `/api/instagram|reddit/…` continuam, agora para a conta de quem pede.
   Ajustes: todos os modelos (transcrição, tratar voz, CrisperWhisper, alinhador, Chatterbox) baixam, preparam e
   apagam em "Deixar o app pronto"; os cartões de cada função ficam só com as configurações. Sobre mostra a build.
+- Entrega "lote-transcricao" (build nova da 0.22.2): transcrever vários arquivos de uma vez, cada um com o seu
+  .txt e .srt, numa tarefa só (ver "Lote de vídeos").
 - Regra de versão (TestFlight): a versão fica fixa e só a build sobe (o workflow usa o número da execução), mesmo
   com função nova; versão nova faz a Apple revisar de novo no teste externo, então só sobe quando for obrigatório.
   O nome das pastas `_subir` é só o nome da entrega. Por isso a correção abaixo saiu
