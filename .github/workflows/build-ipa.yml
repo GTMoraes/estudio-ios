@@ -47,6 +47,14 @@ jobs:
       - name: Compilar o FFmpeg para iPhone
         run: bash scripts/compilar-ffmpeg.sh
 
+      - name: Cache do ONNX Runtime
+        uses: actions/cache@v4
+        with:
+          path: vendor-ort
+          key: onnxruntime-${{ hashFiles('scripts/baixar-onnxruntime.sh') }}
+      - name: Baixar o ONNX Runtime
+        run: bash scripts/baixar-onnxruntime.sh
+
       - name: Gerar o projeto (XcodeGen)
         run: |
           brew install xcodegen

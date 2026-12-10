@@ -10,9 +10,6 @@ packages:
     # = tag v1.1.0. Fixado por commit: o pacote usa unsafeFlags e o SwiftPM
     # recusa isso em dependências resolvidas por versão.
     revision: 1e2a163736dfa5a198e637ae44c114e1c6d5cc2d
-  OnnxRuntime:
-    url: https://github.com/microsoft/onnxruntime-swift-package-manager
-    exactVersion: 1.19.2   # não subir: da 1.2x em diante o iPhone 17 estoura a memória (ver App/MotorVoz/ort/LEIA-ME.txt)
 settings:
   base:
     SWIFT_VERSION: "5.0"
@@ -35,8 +32,10 @@ targets:
       - target: Compartilhar
       - package: Argmax
         product: WhisperKit
-      - package: OnnxRuntime
-        product: onnxruntime
+      # ONNX Runtime 1.19.2: baixado por scripts/baixar-onnxruntime.sh (o pacote Swift da Microsoft saiu do ar).
+      # Não subir: da 1.2x em diante o iPhone 17 estoura a memória (ver App/MotorVoz/ort/LEIA-ME.txt).
+      - framework: vendor-ort/onnxruntime.xcframework
+        embed: true
     entitlements:
       path: App/Estudio.entitlements
       properties:

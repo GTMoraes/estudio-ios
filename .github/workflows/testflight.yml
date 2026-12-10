@@ -66,6 +66,14 @@ jobs:
       - name: Compilar o FFmpeg para iPhone
         run: bash scripts/compilar-ffmpeg.sh
 
+      - name: Cache do ONNX Runtime
+        uses: actions/cache@v4
+        with:
+          path: vendor-ort
+          key: onnxruntime-${{ hashFiles('scripts/baixar-onnxruntime.sh') }}
+      - name: Baixar o ONNX Runtime
+        run: bash scripts/baixar-onnxruntime.sh
+
       - name: Gerar o projeto (XcodeGen)
         run: |
           brew install xcodegen
@@ -108,7 +116,7 @@ jobs:
 
       - name: Corrigir o Info.plist do onnxruntime
         run: |
-          # o pacote do ONNX Runtime vem sem MinimumOSVersion e a Apple recusa o envio (erros 90530/90360);
+          # o ONNX Runtime vem sem MinimumOSVersion e a Apple recusa o envio (erros 90530/90360);
           # a exportação a seguir assina tudo de novo, então mexer aqui não quebra a assinatura final
           for F in build/Estudio.xcarchive/Products/Applications/Estudio.app/Frameworks/*.framework; do
             P="$F/Info.plist"

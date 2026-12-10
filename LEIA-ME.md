@@ -279,6 +279,9 @@ nova do app ou atualizar o iOS (a chave é a pasta do app + a versão do iOS).
 - Subida por git (desde o lote de transcrição): clone em `estudio-ios\repo`; o Claude grava os arquivos lá e o
   Gabriel cola `git add -A; git commit; git push`. O "Enviar ao TestFlight" roda sozinho a cada push na main
   (menos quando só muda `.md` ou `testes/`); a pasta `_subir` deixou de ser usada.
+- ONNX Runtime (dez/2026): o pacote Swift `microsoft/onnxruntime-swift-package-manager` saiu do ar. O mesmo
+  binário 1.19.2 agora vem do arquivo oficial `download.onnxruntime.ai/pod-archive-onnxruntime-c-1.19.2.zip`, baixado
+  por `scripts/baixar-onnxruntime.sh` para `vendor-ort/` (com cache) e embutido pelo `project.yml`.
 - Regra de versão (TestFlight): a versão fica fixa e só a build sobe (o workflow usa o número da execução), mesmo
   com função nova; versão nova faz a Apple revisar de novo no teste externo, então só sobe quando for obrigatório.
   O nome das pastas `_subir` é só o nome da entrega. Por isso a correção abaixo saiu
