@@ -2,7 +2,6 @@ import Foundation
 import AVFoundation
 import CoreML
 import os
-import OnnxRuntimeBindings   // liga a biblioteca do ONNX Runtime (usada pela API C em mv_ort.c)
 
 /// Tratamento de voz no iPhone: o mesmo motor da nuvem (motor_voz), portado para C
 /// (App/MotorVoz). Aqui ficam os modelos (baixados na 1ª vez), a leitura do áudio e a
