@@ -1,10 +1,21 @@
 name: Enviar ao TestFlight
 
 # Compila, assina para a App Store e envia o Estúdio ao TestFlight.
-# Só roda quando você manda (aba Actions > "Enviar ao TestFlight" > Run workflow).
+# Roda sozinho a cada push na main (menos quando só muda documentação ou testes) e também
+# quando você manda (aba Actions > "Enviar ao TestFlight" > Run workflow).
 # Secrets: ASC_KEY_ID, ASC_ISSUER_ID, ASC_KEY_P8, APPLE_TEAM_ID, DIST_P12, DIST_P12_SENHA.
 on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**/*.md'
+      - 'testes/**'
   workflow_dispatch:
+
+# dois pushes seguidos: o segundo espera o primeiro terminar (nenhum envio é cortado no meio)
+concurrency:
+  group: testflight
+  cancel-in-progress: false
 
 jobs:
   testflight:

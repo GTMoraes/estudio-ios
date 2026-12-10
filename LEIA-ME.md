@@ -276,6 +276,9 @@ nova do app ou atualizar o iOS (a chave é a pasta do app + a versão do iOS).
   apagam em "Deixar o app pronto"; os cartões de cada função ficam só com as configurações. Sobre mostra a build.
 - Entrega "lote-transcricao" (build nova da 0.22.2): transcrever vários arquivos de uma vez, cada um com o seu
   .txt e .srt, numa tarefa só (ver "Lote de vídeos").
+- Subida por git (desde o lote de transcrição): clone em `estudio-ios\repo`; o Claude grava os arquivos lá e o
+  Gabriel cola `git add -A; git commit; git push`. O "Enviar ao TestFlight" roda sozinho a cada push na main
+  (menos quando só muda `.md` ou `testes/`); a pasta `_subir` deixou de ser usada.
 - Regra de versão (TestFlight): a versão fica fixa e só a build sobe (o workflow usa o número da execução), mesmo
   com função nova; versão nova faz a Apple revisar de novo no teste externo, então só sobe quando for obrigatório.
   O nome das pastas `_subir` é só o nome da entrega. Por isso a correção abaixo saiu
