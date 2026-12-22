@@ -1,0 +1,48 @@
+name: Reexecutar quando falta Mac
+
+# Às vezes o GitHub não tem Mac livre: a execução espera 15 min e falha sem nem começar ("The job was not acquired by
+# Runner"). Este roda num Linux, confere se foi só isso e manda executar de novo até conseguir, por quase 6 h. Se algum
+# passo chegou a rodar, a falha é outra (código, assinatura) e fica como está.
+on:
+  workflow_run:
+    workflows: ["Gerar IPA"]
+    types: [completed]
+
+permissions:
+  actions: write
+
+jobs:
+  vigia:
+    # os pedidos feitos por ele mesmo já estão sendo acompanhados; um "Re-run" seu ganha um vigia novo
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.triggering_actor.login != 'github-actions[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - name: Pedir de novo até ter um Mac
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXECUCAO: ${{ github.event.workflow_run.id }}
+          NUMERO: ${{ github.event.workflow_run.run_number }}
+          FLUXO: ${{ github.event.workflow_run.workflow_id }}
+        run: |
+          API="repos/$GITHUB_REPOSITORY/actions"
+          PEDIDA=0
+          while [ $SECONDS -lt 20400 ]; do
+            # uma falha da rede ou do GitHub aqui só faz perguntar de novo
+            LIDO=$(gh api "$API/runs/$EXECUCAO" --jq '"\(.status) \(.conclusion) \(.run_attempt)"') || { sleep 60; continue; }
+            read -r ESTADO FIM TENTATIVA <<< "$LIDO"
+            # ainda rodando, na fila, ou o pedido que acabei de fazer ainda não apareceu
+            if [ "$ESTADO" != completed ] || [ "$TENTATIVA" -le "$PEDIDA" ]; then sleep 60; continue; fi
+            if [ "$FIM" != failure ]; then echo "tentativa $TENTATIVA: $FIM"; exit 0; fi
+
+            PASSOS=$(gh api "$API/runs/$EXECUCAO/jobs?filter=latest" --jq '[.jobs[].steps | length] | add // 0') || { sleep 60; continue; }
+            if [ "$PASSOS" != 0 ]; then echo "tentativa $TENTATIVA: teve Mac e falhou num passo. Não é falta de Mac: não peço de novo."; exit 0; fi
+            NOVA=$(gh api "$API/workflows/$FLUXO/runs?per_page=1" --jq '.workflow_runs[0].run_number') || { sleep 60; continue; }
+            if [ "$NOVA" != "$NUMERO" ]; then echo "já existe a execução $NOVA, mais nova que esta ($NUMERO): fica com ela."; exit 0; fi
+
+            echo "tentativa $TENTATIVA: não havia Mac livre. Peço outra em 2 min."
+            sleep 120
+            if gh api -X POST "$API/runs/$EXECUCAO/rerun" --silent; then PEDIDA=$TENTATIVA; fi
+          done
+          echo "::error::quase 6 h sem Mac livre no GitHub. Tente mais tarde: abra a execução e toque em Re-run jobs."
+          exit 1

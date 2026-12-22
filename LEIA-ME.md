@@ -456,8 +456,8 @@ Na voz, os sufixos (`-mix-tratado`, `-voz-tratada`, `-trilha-separada`) continua
 2. A aba **Actions** roda o "Gerar IPA" a cada envio (~10–15 min; a 1ª vez baixa o WhisperKit e compila o LAME e o Vorbis, depois fica em cache).
 3. Ao terminar, baixe o artefato **Estudio-ipa** (é um .zip com o `Estudio.ipa` dentro).
 4. Se falhar, baixe o artefato **xcodebuild-log** e me mande — ou copie as linhas `error:` do passo
-   "Resumo dos erros". Vermelho com "The job was not acquired by Runner": faltou Mac no GitHub, não é o código. Abra a
-   execução e toque em **Re-run jobs**.
+   "Resumo dos erros". Vermelho com "The job was not acquired by Runner": faltou Mac no GitHub, não é o código. O
+   `reexecutar.yml` pede de novo sozinho, por quase 6 h (para pedir à mão: abra a execução › **Re-run jobs**).
 
 ## Como instalar
 
@@ -527,7 +527,7 @@ novo na nuvem e baixar o modelo de transcrição outra vez (~630 MB).
 - `Compartilhar/` — extensão de compartilhar: guarda o link/arquivo numa caixa do grupo de apps e abre o app.
 - `Compartilhado/` — caixa de entrada usada pelos dois.
 - `.github/workflows/build-ipa.yml` — compila, gera o IPA com assinatura provisória (a AltStore reassina) e manda o do
-  link assinado para o GT-SRV.
+  link assinado para o GT-SRV. `reexecutar.yml`: executa de novo quando o GitHub não tinha Mac livre.
 
 Legenda: mesmas regras do site (até 90 caracteres e 7 s por bloco, quebra em pausa > 0,8 s e em
 fim de frase), e a mesma proteção contra loop de alucinação (12 trechos iguais seguidos).
