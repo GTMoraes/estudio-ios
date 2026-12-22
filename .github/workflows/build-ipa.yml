@@ -1,15 +1,21 @@
 name: Gerar IPA
 
-# A cada push saem dois IPAs, no mesmo Release:
-#  - Estudio.ipa, sem assinatura: a AltStore assina e instala;
-#  - Estudio-assinado.ipa (link assinado): assinado pela conta paga, para os iPhones registrados nela. É o mesmo
-#    identificador e a mesma equipe do app do TestFlight, então instala por cima e mantém os dados. Instala por
-#    https://estudio.frx9.com/instalar.html (site/instalar.html), sem passar pelo App Store Connect.
-# O link assinado usa os secrets ASC_KEY_ID, ASC_ISSUER_ID, ASC_KEY_P8, APPLE_TEAM_ID, DIST_P12 e DIST_P12_SENHA.
-# Sem eles, ou se a assinatura falhar, o IPA da AltStore sai do mesmo jeito.
+# A cada push saem dois IPAs:
+#  - Estudio.ipa, sem assinatura, no Release público: a AltStore assina e instala;
+#  - o do link assinado, assinado pela conta paga para os iPhones registrados nela. É o mesmo identificador e a mesma
+#    equipe do app do TestFlight, então instala por cima e mantém os dados. Leva dentro o UDID do iPhone, por isso NUNCA
+#    vai para o Release nem para os artefatos: vai para o MinIO do GT-SRV, num endereço secreto (scripts/atualizacao.py).
+#    O Bark avisa quando fica pronto e o próprio app se atualiza (App/Motor/Atualizacao.swift).
+# O link assinado usa os secrets ASC_KEY_ID, ASC_ISSUER_ID, ASC_KEY_P8, APPLE_TEAM_ID, DIST_P12, DIST_P12_SENHA e
+# APPS_ENVIO. Sem eles, ou se a assinatura falhar, o IPA da AltStore sai do mesmo jeito.
 on:
   push:
   workflow_dispatch:
+
+# dois pushes seguidos: o segundo espera, para um não gravar por cima do outro no servidor
+concurrency:
+  group: build-ipa
+  cancel-in-progress: false
 
 permissions:
   contents: write        # para publicar o IPA em Releases
@@ -76,7 +82,7 @@ jobs:
             -derivedDataPath build \
             -skipPackagePluginValidation -skipMacroValidation \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
-            CURRENT_PROJECT_VERSION=${{ github.run_number }} \
+            CURRENT_PROJECT_VERSION=${{ github.run_number }} CANAL=LINK_ASSINADO \
             build 2>&1 | tee xcodebuild.log | grep -E "error:|warning: .*deprecated|BUILD (SUCCEEDED|FAILED)" || true
           grep -q "BUILD SUCCEEDED" xcodebuild.log
 
@@ -106,8 +112,9 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           DIST_P12: ${{ secrets.DIST_P12 }}
           DIST_P12_SENHA: ${{ secrets.DIST_P12_SENHA }}
+          APPS_ENVIO: ${{ secrets.APPS_ENVIO }}
         run: |
-          for v in ASC_KEY_ID ASC_ISSUER_ID ASC_KEY_P8 APPLE_TEAM_ID DIST_P12 DIST_P12_SENHA; do
+          for v in ASC_KEY_ID ASC_ISSUER_ID ASC_KEY_P8 APPLE_TEAM_ID DIST_P12 DIST_P12_SENHA APPS_ENVIO; do
             [ -n "${!v}" ] || { echo "::warning::sem o secret $v: só o IPA da AltStore"; exit 0; }
           done
           set -euo pipefail
@@ -137,6 +144,7 @@ jobs:
           cp -R build/Build/Products/Release-iphoneos/Estudio.app assinado/Payload/
           A=assinado/Payload/Estudio.app
           X="$A/PlugIns/Compartilhar.appex"
+          python scripts/atualizacao.py endereco estudio "$A"
           cp "$RUNNER_TEMP/adhoc/com.gtm.estudio.mobileprovision" "$A/embedded.mobileprovision"
           cp "$RUNNER_TEMP/adhoc/com.gtm.estudio.compartilhar.mobileprovision" "$X/embedded.mobileprovision"
           ASSINA=(codesign --force --sign "$ID" --keychain "$KC" --timestamp=none)
@@ -147,21 +155,26 @@ jobs:
           "${ASSINA[@]}" --entitlements "$RUNNER_TEMP/adhoc/com.gtm.estudio.entitlements" "$A"
           codesign --verify --deep --strict --verbose=2 "$A"
           python scripts/asc.py conferir "$A" "$APPLE_TEAM_ID"
-          (cd assinado && zip -qry ../Estudio-assinado.ipa Payload)
-          ls -la Estudio-assinado.ipa
 
-          # o manifest que o iPhone lê para instalar pelo link
-          VER=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$A/Info.plist")
-          IPA="https://github.com/${GITHUB_REPOSITORY}/releases/download/build-${GITHUB_RUN_NUMBER}/Estudio-assinado.ipa"
-          VER="$VER" IPA="$IPA" python - <<'PY'
-          import os, plistlib
-          with open("manifest.plist", "wb") as f:
-              plistlib.dump({"items": [{
-                  "assets": [{"kind": "software-package", "url": os.environ["IPA"]}],
-                  "metadata": {"bundle-identifier": "com.gtm.estudio", "bundle-version": os.environ["VER"],
-                               "kind": "software", "title": "Estúdio"}}]}, f)
-          PY
-          cat manifest.plist
+          # fora da pasta do repositório: este IPA não pode ir parar no Release nem nos artefatos, que são públicos
+          IPA="$RUNNER_TEMP/estudio.ipa"
+          (cd assinado && zip -qry "$IPA" Payload)
+          python scripts/atualizacao.py enviar estudio "Estúdio" estudio "$IPA" \
+            "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/App/Assets.xcassets/AppIcon.appiconset/icone.png"
+
+      # O workflow de 22/12/2026 punha o IPA assinado no Release, que é público, com o UDID dentro. O normal é não achar nada
+      - name: Tirar dos Releases o IPA assinado
+        if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | .tag_name as $t | .assets[] | select(.name == "Estudio-assinado.ipa" or .name == "manifest.plist") | "\(.id) \($t) \(.name)"' > velhos.txt
+          while read -r ID TAG NOME; do
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$ID" < /dev/null
+            echo "apagado: $NOME ($TAG)"
+          done < velhos.txt
 
       - name: Publicar o IPA em Releases (link direto)
         uses: softprops/action-gh-release@v2
@@ -172,11 +185,7 @@ jobs:
             Commit ${{ github.sha }}
             Link fixo para a versão mais nova:
             https://github.com/${{ github.repository }}/releases/latest/download/Estudio.ipa
-            Estudio-assinado.ipa e manifest.plist: o link assinado (só instala nos iPhones registrados na conta).
-          files: |
-            Estudio.ipa
-            Estudio-assinado.ipa
-            manifest.plist
+          files: Estudio.ipa
           make_latest: true
 
       - name: Link do IPA
@@ -185,17 +194,12 @@ jobs:
           echo "Desta build: https://github.com/${{ github.repository }}/releases/download/build-${{ github.run_number }}/Estudio.ipa" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "Sempre a mais nova: https://github.com/${{ github.repository }}/releases/latest/download/Estudio.ipa" >> $GITHUB_STEP_SUMMARY
-          if [ -f Estudio-assinado.ipa ] && [ -f manifest.plist ]; then
+          if [ "${{ steps.assinado.outcome }}" = success ] && [ -f vence.txt ]; then
             {
               echo ""
               echo "### Link assinado (build ${{ github.run_number }})"
-              echo "No iPhone, no Safari: https://estudio.frx9.com/instalar.html"
-              echo ""
-              echo "Ou cole na barra de endereço do Safari:"
-              echo ""
-              echo "    itms-services://?action=download-manifest&url=https://github.com/${{ github.repository }}/releases/latest/download/manifest.plist"
-              echo ""
-              echo "A assinatura vale até $(cat vence.txt 2>/dev/null || echo '?'); cada build novo renova."
+              echo "No servidor. O Bark avisa e o próprio app se atualiza (Ajustes › Sobre › Procurar atualização)."
+              echo "A assinatura vale até $(cat vence.txt); cada build novo renova."
             } >> $GITHUB_STEP_SUMMARY
           fi
 

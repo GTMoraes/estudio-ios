@@ -281,8 +281,10 @@ Se um modelo fechar o app duas vezes ao carregar, para de tentar sozinho até vo
   `/api/contas…`; as antigas `/api/instagram|reddit/…` continuam, agora para a conta de quem pede.
   Ajustes: todos os modelos (transcrição, tratar voz, CrisperWhisper, alinhador, Chatterbox) baixam, preparam e
   apagam em "Deixar o app pronto"; os cartões de cada função ficam só com as configurações. Sobre mostra a build.
+- Entrega "atualizacao" (dez/2026, build nova da 0.22.2): o app avisa que há versão nova e se atualiza, e o IPA
+  assinado sai do GitHub e vai para o GT-SRV. Ver "Como instalar › Link assinado e atualização pelo app".
 - Entrega "narradores" (dez/2026, build nova da 0.22.2): ver "Quem fala", "Cópia do histórico", "Deixar o app pronto"
-  e "Como instalar › Link assinado". O que termina de processar não tira mais você do editor de outro item
+  e "Como instalar". O que termina de processar não tira mais você do editor de outro item
   (`Estudio.podeAbrir`), e os editores gravam também quando o app sai da tela.
 - Entrega "lote-transcricao" (build nova da 0.22.2): transcrever vários arquivos de uma vez, cada um com o seu
   .txt e .srt, numa tarefa só (ver "Lote de vídeos").
@@ -449,27 +451,45 @@ Na voz, os sufixos (`-mix-tratado`, `-voz-tratada`, `-trilha-separada`) continua
 
 ## Como gerar o IPA (sem Mac)
 
-1. O repositório é `GTMoraes/estudio-ios`, **público** (o link assinado e os Releases baixam sem login).
+1. O repositório é `GTMoraes/estudio-ios`, **público** (os Releases baixam sem login; nenhum segredo fica aqui).
    `git push` do clone em `estudio-ios\repo`.
 2. A aba **Actions** roda o "Gerar IPA" a cada envio (~10–15 min; a 1ª vez baixa o WhisperKit e compila o LAME e o Vorbis, depois fica em cache).
 3. Ao terminar, baixe o artefato **Estudio-ipa** (é um .zip com o `Estudio.ipa` dentro).
 4. Se falhar, baixe o artefato **xcodebuild-log** e me mande — ou copie as linhas `error:` do passo
-   "Resumo dos erros".
+   "Resumo dos erros". Vermelho com "The job was not acquired by Runner": faltou Mac no GitHub, não é o código. Abra a
+   execução e toque em **Re-run jobs**.
 
 ## Como instalar
 
-### Link assinado (desde dez/2026)
+### Link assinado e atualização pelo app (desde dez/2026)
 
-O "Gerar IPA" também assina o app com a conta paga (ad hoc), só para os iPhones registrados nela, e publica no mesmo
-Release: `Estudio-assinado.ipa` e `manifest.plist`. No Safari do iPhone, abra https://estudio.frx9.com/instalar.html
-(fonte: `site/instalar.html`) e toque em instalar. Tem o mesmo identificador e a mesma equipe do app do TestFlight:
-instala por cima e mantém histórico, modelos e logins. Não passa pelo App Store Connect nem pela revisão. A assinatura
-vale até a data que aparece no resumo do workflow; cada build renova.
+O "Gerar IPA" também assina o app com a conta paga (ad hoc), só para os iPhones registrados nela. Esse IPA leva dentro o
+UDID dos iPhones (o perfil exige), então não vai para o Release nem para os artefatos, que são públicos: vai para o MinIO
+do GT-SRV (`storage.frx9.com`), num endereço secreto. Não passa pelo App Store Connect nem pela revisão.
 
-Usa os seis secrets (`APPLE_TEAM_ID`, `ASC_KEY_ID`, `ASC_ISSUER_ID`, `ASC_KEY_P8`, `DIST_P12`, `DIST_P12_SENHA`).
-`scripts/asc.py adhoc` recria os perfis com todos os iPhones da conta, então um iPhone novo entra registrando o UDID em
-developer.apple.com e rodando o workflow de novo. Se a assinatura falhar, o IPA da AltStore sai mesmo assim e o workflow
-fica vermelho só no último passo.
+- **Atualizar:** o Bark avisa quando a build fica pronta (tocar abre o app já pedindo para instalar) e o app confere
+  sozinho ao abrir (faixa no alto, ou Ajustes › Sobre › Procurar atualização). O iPhone sempre mostra o aviso "Instalar":
+  nenhum app se atualiza calado. Depois da resposta o app se fecha, porque no iOS 26 a instalação fica parada com ele
+  aberto. Com trabalho rodando ou editor aberto, espera terminar. Código: `App/Motor/Atualizacao.swift` (o mesmo arquivo
+  do Nobreak). No app da AltStore nada disso aparece. No do TestFlight o código nem entra, porque a Apple recusa app que
+  tenha `itms-services` dentro: ele só é compilado com `CANAL=LINK_ASSINADO`, que está só no `build-ipa.yml`.
+- **Instalar do zero** (iPhone novo, app apagado): a página `…/estudio/instalar.html`, no Safari. O endereço dela aparece
+  no WSL do GT-SRV com `python3 ~/apps-iphone/preparar-apps.py --ver`.
+- **Servidor (uma vez só):** `scripts/preparar-apps.py` cria o depósito `apps-iphone` no MinIO (lê quem sabe o endereço
+  inteiro, grava quem tem a chave de envio, ninguém lista), testa pela internet e mostra o secret `APPS_ENVIO`, o mesmo
+  para todos os apps. Se o endereço vazar: `--trocar`, secret novo nos repositórios e uma instalação pela página nova.
+- **No build:** `scripts/atualizacao.py` grava no app, antes de assinar, de onde ele confere; depois manda o IPA, o
+  manifest, a página e, por último, o `versao.json`, que é o que o app lê. Outro app entra no esquema com esse script, o
+  `Atualizacao.swift` e o secret.
+
+O identificador e a equipe são os do app do TestFlight, então a troca mantém histórico, modelos e logins. O iPhone, porém,
+pode recusar um link assinado por cima de um app que veio do TestFlight (há relatos: toca em Instalar e nada acontece).
+Nesse caso não apague o app antes de salvar o que importa: dá para instalar pelo cabo.
+
+Secrets: `APPLE_TEAM_ID`, `ASC_KEY_ID`, `ASC_ISSUER_ID`, `ASC_KEY_P8`, `DIST_P12`, `DIST_P12_SENHA` e `APPS_ENVIO`. A
+assinatura vale até a data do resumo do workflow; cada build renova. `scripts/asc.py adhoc` recria os perfis com todos os
+iPhones da conta: um iPhone novo entra registrando o UDID em developer.apple.com e rodando o workflow de novo. Se a
+assinatura falhar, o IPA da AltStore sai mesmo assim e o workflow fica vermelho só no último passo.
 
 ### AltStore
 
@@ -501,12 +521,13 @@ novo na nuvem e baixar o modelo de transcrição outra vez (~630 MB).
 
 - `project.yml` — projeto (XcodeGen); o `.xcodeproj` é gerado no GitHub Actions.
 - `App/` — app: `Motor/` (nuvem, transcrição local, voz, conversores, Drive, conta Google, histórico), `Telas/` (SwiftUI).
-- `site/`: a página de instalação pelo link assinado (publicada em estudio.frx9.com/instalar.html).
+- `scripts/preparar-apps.py` (roda no GT-SRV) e `scripts/atualizacao.py` (roda no build): o link assinado e a
+  atualização pelo app.
 - `site-google/` — página inicial e política de privacidade exigidas pelo Google (publicadas em estudio.frx9.com).
 - `Compartilhar/` — extensão de compartilhar: guarda o link/arquivo numa caixa do grupo de apps e abre o app.
 - `Compartilhado/` — caixa de entrada usada pelos dois.
-- `.github/workflows/build-ipa.yml` — compila, gera o IPA com assinatura provisória (a AltStore reassina) e o do link
-  assinado.
+- `.github/workflows/build-ipa.yml` — compila, gera o IPA com assinatura provisória (a AltStore reassina) e manda o do
+  link assinado para o GT-SRV.
 
 Legenda: mesmas regras do site (até 90 caracteres e 7 s por bloco, quebra em pausa > 0,8 s e em
 fim de frase), e a mesma proteção contra loop de alucinação (12 trechos iguais seguidos).

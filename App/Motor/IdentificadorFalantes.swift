@@ -137,10 +137,10 @@ actor IdentificadorFalantes {
             while j < uteis.count, j - k < vagas, uteis[j].f <= t0 + janela { j += 1 }
             let grupo = uteis[k..<j]
             try autoreleasepool {
-                let onda = try MLMultiArray(shape: [1, NSNumber(value: tamanho)], dataType: .float16)
-                onda.withUnsafeMutableBufferPointer(ofType: Float16.self) { p, _ in
+                let onda = try MLMultiArray(shape: [1, NSNumber(value: tamanho)], dataType: .float32)
+                onda.withUnsafeMutableBufferPointer(ofType: Float.self) { p, _ in
                     let ini = Int(t0 * 16000)
-                    for n in 0..<tamanho { p[n] = ini + n < amostras.count ? Float16(amostras[ini + n]) : 0 }
+                    for n in 0..<tamanho { p[n] = ini + n < amostras.count ? amostras[ini + n] : 0 }
                 }
                 let recortes = try MLMultiArray(shape: [1, NSNumber(value: vagas), NSNumber(value: quadros)], dataType: .float16)
                 recortes.withUnsafeMutableBufferPointer(ofType: Float16.self) { p, _ in

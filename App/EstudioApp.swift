@@ -13,13 +13,15 @@ struct EstudioApp: App {
                 .environment(estudio)
                 .preferredColorScheme(.dark)
                 .tint(Tema.acento)
-                .onOpenURL { estudio.abrir($0) }
+                .onOpenURL { if !Atualizacao.shared.abriu($0) { estudio.abrir($0) } }
                 .onAppear {
+                    ligarAtualizacao()
                     estudio.retomar()
                     estudio.lerCaixa()
                     Preparacao.shared.conferir(estudio)
                 }
                 .onChange(of: fase) { _, nova in
+                    Atualizacao.shared.faseMudou(nova)
                     switch nova {
                     case .active: estudio.faseMudou(ativo: true); estudio.lerCaixa(); Preparacao.shared.conferir(estudio)
                     case .background: estudio.faseMudou(ativo: false); Preparacao.shared.saiuDaTela(); PreparoNoturno.agendar()
@@ -27,6 +29,19 @@ struct EstudioApp: App {
                     }
                 }
         }
+    }
+
+    /// A instalação fecha o app: só com nada rodando nem aberto (inclusive o que está na nuvem ou na fila).
+    private func ligarAtualizacao() {
+        let estudio = estudio
+        Atualizacao.shared.avisar = { estudio.aviso = $0 }
+        Atualizacao.shared.ocupado = {
+            // refazer os modelos sozinho não conta: a atualização joga essa compilação fora do mesmo jeito
+            estudio.trabalhando || estudio.entrada != nil || estudio.editoresAbertos > 0 || CopiaEmCurso.shared.rodando
+                || (estudio.editorNaVez && !Preparacao.shared.automatica)
+        }
+        Atualizacao.shared.antesDeFechar = { Preparacao.shared.saiuDaTela(); PreparoNoturno.agendar() }
+        Task { await Atualizacao.shared.procurar() }
     }
 }
 
@@ -50,8 +65,11 @@ struct RaizView: View {
             ProcessarView(entrada: entrada)
         }
         .safeAreaInset(edge: .top, spacing: 0) {
-            if estudio.processandoLocal { AvisoProcessando() }
-            else if Preparacao.shared.automatica { AvisoPreparando() }
+            VStack(spacing: 0) {
+                if estudio.processandoLocal { AvisoProcessando() }
+                else if Preparacao.shared.automatica { AvisoPreparando() }
+                FaixaAtualizacao()
+            }
         }
         .alert("Aviso", isPresented: Binding(get: { estudio.aviso != nil }, set: { if !$0 { estudio.aviso = nil } })) {
             Button("OK", role: .cancel) {}

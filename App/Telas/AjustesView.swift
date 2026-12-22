@@ -48,6 +48,7 @@ struct AjustesView: View {
                         let b = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
                         // no TestFlight a versão fica fixa entre correções; a build diz qual cada pessoa tem
                         Text("Estúdio \(v) (build \(b))").font(.subheadline)
+                        LinhaAtualizacao().buttonStyle(.glass)
                         Text("FFmpeg \(String(cString: estudio_ffmpeg_versao())) · VP9 \(estudio_ffmpeg_decodifica("vp9") == 1 ? "sim" : "não") · AV1 \(estudio_ffmpeg_decodifica("av1") == 1 ? "sim" : "não")")
                             .font(.footnote).foregroundStyle(Tema.texto2)
                         Text("Os resultados ficam no app Arquivos, em “No meu iPhone › Estúdio › Resultados”.")

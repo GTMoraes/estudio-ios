@@ -561,6 +561,8 @@ final class Estudio {
     /// Parar sem descartar (sistema encerrou a tarefa em segundo plano).
     private func pausar(_ id: UUID) { tarefas[id]?.cancel() }
     func rodando(_ id: UUID) -> Bool { tarefas[id] != nil }
+    /// Há algum trabalho em andamento ou na fila, no iPhone ou na nuvem?
+    var trabalhando: Bool { !tarefas.isEmpty }
 
     /// Há trabalho rodando no iPhone (mostra o aviso para não sair do app).
     var processandoLocal: Bool {

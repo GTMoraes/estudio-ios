@@ -98,6 +98,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.gtm.estudio
         # TestFlight: o workflow testflight.yml passa PERFIL_APP; no build do AltStore fica vazio
         PROVISIONING_PROFILE_SPECIFIER: $(PERFIL_APP)
+        # build-ipa.yml passa CANAL=LINK_ASSINADO (App/Motor/Atualizacao.swift); no TestFlight fica vazio
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) $(CANAL)"
         SWIFT_OBJC_BRIDGING_HEADER: App/Codificadores/Estudio-Bridging-Header.h
         HEADER_SEARCH_PATHS: "$(PROJECT_DIR)/vendor/include $(PROJECT_DIR)/vendor-ff/include $(PROJECT_DIR)/App/MotorVoz"
         LIBRARY_SEARCH_PATHS: "$(PROJECT_DIR)/vendor/lib $(PROJECT_DIR)/vendor-ff/lib"
