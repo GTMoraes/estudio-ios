@@ -5,6 +5,8 @@ struct EstudioApp: App {
     @State private var estudio = Estudio()
     @Environment(\.scenePhase) private var fase
 
+    init() { PreparoNoturno.registrar() }
+
     var body: some Scene {
         WindowGroup {
             RaizView()
@@ -15,11 +17,12 @@ struct EstudioApp: App {
                 .onAppear {
                     estudio.retomar()
                     estudio.lerCaixa()
+                    Preparacao.shared.conferir(estudio)
                 }
                 .onChange(of: fase) { _, nova in
                     switch nova {
-                    case .active: estudio.faseMudou(ativo: true); estudio.lerCaixa()
-                    case .background: estudio.faseMudou(ativo: false)
+                    case .active: estudio.faseMudou(ativo: true); estudio.lerCaixa(); Preparacao.shared.conferir(estudio)
+                    case .background: estudio.faseMudou(ativo: false); Preparacao.shared.saiuDaTela(); PreparoNoturno.agendar()
                     default: break                 // .inactive (Central de Controle etc.): segue rodando
                     }
                 }
@@ -48,6 +51,7 @@ struct RaizView: View {
         }
         .safeAreaInset(edge: .top, spacing: 0) {
             if estudio.processandoLocal { AvisoProcessando() }
+            else if Preparacao.shared.automatica { AvisoPreparando() }
         }
         .alert("Aviso", isPresented: Binding(get: { estudio.aviso != nil }, set: { if !$0 { estudio.aviso = nil } })) {
             Button("OK", role: .cancel) {}
@@ -62,6 +66,28 @@ struct RaizView: View {
         } message: {
             Text("O app foi fechado enquanto processava. Dá para continuar de onde parou (também pelo botão Continuar em Resultados).")
         }
+    }
+}
+
+/// Faixa no topo enquanto o app refaz sozinho a compilação dos modelos, depois de uma atualização.
+struct AvisoPreparando: View {
+    @State private var prep = Preparacao.shared
+
+    var body: some View {
+        let atual = Preparacao.Parte.allCases.first { prep.andamento[$0] != nil }
+        HStack(spacing: 10) {
+            ProgressView()
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Refazendo os modelos depois da atualização").font(.footnote.weight(.semibold))
+                Text((atual.map { prep.titulo($0) + ". " } ?? "") + "Leva alguns minutos; pode usar o app. O que você pedir entra na fila.")
+                    .font(.caption2).foregroundStyle(Tema.texto2).lineLimit(2)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 14).padding(.vertical, 9)
+        .glassEffect(.regular, in: .rect(cornerRadius: 18))
+        .padding(.horizontal, 12)
+        .padding(.bottom, 4)
     }
 }
 

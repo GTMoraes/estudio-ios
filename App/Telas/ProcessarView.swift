@@ -86,6 +86,7 @@ struct PainelLink: View {
     @State private var naNuvem = UserDefaults.standard.bool(forKey: "nuvemPorPadrao")
     @State private var idioma = UserDefaults.standard.string(forKey: "idioma") ?? "pt"
     @State private var padrao = PadraoNome.ler(.link)
+    @State private var quemFala: Int?
 
     @State private var gatilho = 0
 
@@ -146,8 +147,9 @@ struct PainelLink: View {
                 }
                 Cartao(titulo: "Transcrever", icone: "text.quote") {
                     OpcoesTranscricao(naNuvem: $naNuvem, idioma: $idioma)
+                    OpcaoQuemFala(pessoas: $quemFala, nota: naNuvem ? OpcaoQuemFala.notaDaNuvem : nil)
                     BotaoPrincipal(titulo: "Transcrever", icone: "text.badge.checkmark") {
-                        usar(); estudio.transcreverLink(info, naNuvem: naNuvem, idioma: idioma, padrao: padrao); fechar()
+                        usar(); estudio.transcreverLink(info, naNuvem: naNuvem, idioma: idioma, padrao: padrao, quemFala: quemFala); fechar()
                     }
                 }
                 }
@@ -201,6 +203,7 @@ struct PainelArquivo: View {
     @State private var dataOriginal = Date()
     @State private var temVideo = false
     @State private var presetLegenda = PresetLegenda.todos[0].id
+    @State private var quemFala: Int?
     @State private var editor: AberturaEditor?
 
     private let notaData = "{data} e {datahora} = quando o áudio/vídeo foi gravado (se o arquivo não disser, a data do arquivo)."
@@ -282,15 +285,18 @@ struct PainelArquivo: View {
                 Picker("Começar com o estilo", selection: $presetLegenda) {
                     ForEach(PresetLegenda.comSalvos) { p in Text(p.nome).tag(p.id) }
                 }
+                OpcaoQuemFala(pessoas: $quemFala, nota: "No editor você dá os nomes e escolhe entre uma cor para cada pessoa e “Fulano:” na frente.")
                 Text("Dá para trocar tudo no editor, sem transcrever de novo.").font(.caption).foregroundStyle(Tema.texto2)
             }
             BotaoPrincipal(titulo: "Transcrever para legendar", icone: "captions.bubble.fill") {
-                estudio.legendar(arquivo, nome: nome, idioma: idioma, preset: presetLegenda, data: dataOriginal); fechar()
+                estudio.legendar(arquivo, nome: nome, idioma: idioma, preset: presetLegenda, data: dataOriginal, quemFala: quemFala); fechar()
             }
         case .transcrever:
             Cartao(titulo: "Transcrever", icone: "text.quote") {
                 OpcoesTranscricao(naNuvem: $naNuvem, idioma: $idioma)
-                Text("Sai o texto completo (.txt) e a legenda com tempos (.srt).")
+                OpcaoQuemFala(pessoas: $quemFala, nota: naNuvem ? OpcaoQuemFala.notaDaNuvem : nil)
+                Text(quemFala == nil ? "Sai o texto completo (.txt) e a legenda com tempos (.srt)."
+                                     : "Sai o texto completo (.txt) e a legenda com tempos (.srt), com o nome de quem fala.")
                     .font(.footnote).foregroundStyle(Tema.texto2)
             }
             let bt = PadraoNome.base(nome, padrao: padraoTrans, data: dataOriginal)
@@ -298,7 +304,7 @@ struct PainelArquivo: View {
             BotaoPrincipal(titulo: "Transcrever", icone: "text.badge.checkmark") {
                 PadraoNome.gravar(padraoTrans, .transcricao)
                 estudio.transcrever(arquivo, nome: nome, naNuvem: naNuvem, idioma: idioma,
-                                    padrao: padraoTrans, data: dataOriginal); fechar()
+                                    padrao: padraoTrans, data: dataOriginal, quemFala: quemFala); fechar()
             }
         case .voz:
             Cartao(titulo: "Tratar voz", icone: "waveform") {

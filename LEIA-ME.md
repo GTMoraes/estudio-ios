@@ -81,6 +81,13 @@ processador; modelos de voz da GPU + preparação na GPU), com o estado de cada 
 preparar um ou todos. A compilação fica no cache do iOS e é refeita depois de instalar uma versão
 nova do app ou atualizar o iOS (a chave é a pasta do app + a versão do iOS).
 
+O que se perde na atualização é só a compilação, nunca o download. Guardar o modelo fora do app (pasta compartilhada)
+não evita: quem testou teve de compilar de novo do mesmo jeito, e a Apple sugere refazer em segundo plano. Por isso o
+app refaz sozinho (chave "Refazer sozinho depois de atualizar", ligada por padrão): ao abrir, com o app parado
+(`Preparacao.conferir`, uma parte por vez na fila dos trabalhos pesados), ou com o iPhone parado na tomada
+(`PreparoNoturno`, tarefa `com.gtm.estudio.preparar`; só o que é do Neural Engine, a GPU não roda em segundo plano).
+Se um modelo fechar o app duas vezes ao carregar, para de tentar sozinho até você tocar em Preparar.
+
 ## Enquadramento, GIF e WebP animado (0.8)
 
 - Conversor › Enquadramento (`App/Telas/EnquadramentoView.swift`): preencher (recorte no formato
@@ -274,11 +281,15 @@ nova do app ou atualizar o iOS (a chave é a pasta do app + a versão do iOS).
   `/api/contas…`; as antigas `/api/instagram|reddit/…` continuam, agora para a conta de quem pede.
   Ajustes: todos os modelos (transcrição, tratar voz, CrisperWhisper, alinhador, Chatterbox) baixam, preparam e
   apagam em "Deixar o app pronto"; os cartões de cada função ficam só com as configurações. Sobre mostra a build.
+- Entrega "narradores" (dez/2026, build nova da 0.22.2): ver "Quem fala", "Cópia do histórico", "Deixar o app pronto"
+  e "Como instalar › Link assinado". O que termina de processar não tira mais você do editor de outro item
+  (`Estudio.podeAbrir`), e os editores gravam também quando o app sai da tela.
 - Entrega "lote-transcricao" (build nova da 0.22.2): transcrever vários arquivos de uma vez, cada um com o seu
   .txt e .srt, numa tarefa só (ver "Lote de vídeos").
 - Subida por git (desde o lote de transcrição): clone em `estudio-ios\repo`; o Claude grava os arquivos lá e o
-  Gabriel cola `git add -A; git commit; git push`. O "Enviar ao TestFlight" roda sozinho a cada push na main
-  (menos quando só muda `.md` ou `testes/`); a pasta `_subir` deixou de ser usada.
+  Gabriel cola `git add -A; git commit; git push`. Cada push gera o IPA da AltStore e o link assinado. O "Enviar ao
+  TestFlight" também roda a cada push na main (menos quando só muda `.md` ou `testes/`), mas o Gabriel o desativou no
+  GitHub em dez/2026: nada vai para o TestFlight até a Apple decidir sobre a conta.
 - ONNX Runtime (dez/2026): o pacote Swift `microsoft/onnxruntime-swift-package-manager` saiu do ar. O mesmo
   binário 1.19.2 vem por `scripts/baixar-onnxruntime.sh` para `vendor-ort/` (com cache) e é embutido pelo `project.yml`.
   Fontes, na ordem: o pod archive de `download.onnxruntime.ai` (fora do ar em dez/2026, certificado errado) e o pacote
@@ -387,6 +398,36 @@ nova do app ou atualizar o iOS (a chave é a pasta do app + a versão do iOS).
   `Bombeador.bombear(ajustes:)`) e por rampas na prévia. A prévia descarta montagens antigas que terminem depois.
 - 0.14.0: o seletor de idioma ficou. Sem ele, um vídeo em outra língua seria tratado como português.
 
+## Quem fala (narradores)
+
+- Opção "Identificar quem fala" (Não, Automático ou o número de pessoas) em Transcrever, Legendar, link e lote. Dizer
+  o número costuma acertar mais.
+- `App/Motor/IdentificadorFalantes.swift`: SpeakerKit (pyannote em Core ML, da Argmax, no mesmo pacote do WhisperKit).
+  Modelos do Hugging Face `argmaxinc/speakerkit-coreml` (11 MB) em `Application Support/ModelosFalantes`. Limite de 3 h;
+  acima de 30 min o modelo de transcrição sai da memória antes.
+- `App/Motor/Falantes.swift` (só contas, sem tela): `AtribuirFalantes` dá uma pessoa a cada palavra (Viterbi: contrariar
+  o identificador custa, trocar de pessoa no meio da frase também); `Vozes` guarda a impressão da voz de cada fala (256
+  números) para `reverPelasCorrecoes`: o que você corrige à mão vira a referência e o resto é revisto na hora, sem reler
+  o áudio. `duvida` marca as falas em que a voz ficou quase tão perto de outra pessoa ("Próxima dúvida").
+- Legenda: aba "Vozes" (ouvir, dar nome, juntar, cor por pessoa, "Fulano:" na frente) e "Quem fala" em cada bloco (só
+  ele ou até a próxima troca). Um bloco nunca mistura duas pessoas. Legenda já pronta também pode ser identificada, sem
+  transcrever de novo, se o vídeo ainda existir.
+- Transcrição: `Application Support/Falas/<item>/` guarda as palavras com os tempos, as vozes e uma cópia leve do áudio
+  (`<n>.json`, `<n>-vozes.json`, `<n>.m4a`; `<n>` = posição no lote). A tela "Quem fala" (`EditorFalas`) refaz o `.txt` e
+  o `.srt` ao fechar. Ajustes › Armazenamento apaga só os áudios. As transcrições de antes desta entrega não têm isso:
+  para identificar, transcreva de novo.
+- No lote não para para perguntar: sai "Pessoa 1", "Pessoa 2", e os nomes entram depois, arquivo por arquivo.
+- Na nuvem: ela transcreve e as vozes são separadas no iPhone. O texto volta sem o tempo de cada palavra, então a troca
+  só cai entre frases (`porFrase`). Precisa marcar a opção antes de transcrever.
+
+## Cópia do histórico
+
+Ajustes › "Cópia do histórico" (`App/Motor/CopiaHistorico.swift`, `App/Telas/CopiaView.swift`). Exportar cria a pasta
+"Cópia do Estúdio <data>" onde você escolher (fora do Estúdio): `estudio.json` (gravado por último: sem ele a cópia não
+está completa), `historico.json`, `Resultados/`, `Originais/`, `Falas/`, `Fontes/`, `Ajustes/` e, se marcar, `Modelos/`.
+Cada arquivo tem o tamanho conferido e a lista é relida no fim. Importar traz só o que falta: nada do que já existe é
+trocado. Senhas e chaves não vão (Keychain). Trabalho interrompido vai sem a entrada: precisa enviar de novo.
+
 ## Correções (0.11.1)
 
 - 0.11.1: **vídeo saía a 20 fps em vez de 30.** Causa: a composição usava uma grade fixa (instantes n/30) e vídeos
@@ -408,16 +449,33 @@ Na voz, os sufixos (`-mix-tratado`, `-voz-tratada`, `-trilha-separada`) continua
 
 ## Como gerar o IPA (sem Mac)
 
-1. Crie um repositório **privado** no GitHub (ex.: `estudio-ios`) e suba o conteúdo desta pasta
-   (inclusive a pasta oculta `.github`).
+1. O repositório é `GTMoraes/estudio-ios`, **público** (o link assinado e os Releases baixam sem login).
+   `git push` do clone em `estudio-ios\repo`.
 2. A aba **Actions** roda o "Gerar IPA" a cada envio (~10–15 min; a 1ª vez baixa o WhisperKit e compila o LAME e o Vorbis, depois fica em cache).
 3. Ao terminar, baixe o artefato **Estudio-ipa** (é um .zip com o `Estudio.ipa` dentro).
 4. Se falhar, baixe o artefato **xcodebuild-log** e me mande — ou copie as linhas `error:` do passo
    "Resumo dos erros".
 
-Repositório privado gasta minutos de macOS do plano gratuito (cada minuto de Mac conta como 10).
-
 ## Como instalar
+
+### Link assinado (desde dez/2026)
+
+O "Gerar IPA" também assina o app com a conta paga (ad hoc), só para os iPhones registrados nela, e publica no mesmo
+Release: `Estudio-assinado.ipa` e `manifest.plist`. No Safari do iPhone, abra https://estudio.frx9.com/instalar.html
+(fonte: `site/instalar.html`) e toque em instalar. Tem o mesmo identificador e a mesma equipe do app do TestFlight:
+instala por cima e mantém histórico, modelos e logins. Não passa pelo App Store Connect nem pela revisão. A assinatura
+vale até a data que aparece no resumo do workflow; cada build renova.
+
+Usa os seis secrets (`APPLE_TEAM_ID`, `ASC_KEY_ID`, `ASC_ISSUER_ID`, `ASC_KEY_P8`, `DIST_P12`, `DIST_P12_SENHA`).
+`scripts/asc.py adhoc` recria os perfis com todos os iPhones da conta, então um iPhone novo entra registrando o UDID em
+developer.apple.com e rodando o workflow de novo. Se a assinatura falhar, o IPA da AltStore sai mesmo assim e o workflow
+fica vermelho só no último passo.
+
+### AltStore
+
+A AltStore troca o identificador do app (acrescenta o código da equipe), seja qual for a conta. Por isso não atualiza por
+cima do app do TestFlight nem do link assinado: instala um segundo Estúdio, vazio. Para passar de um para o outro, use a
+"Cópia do histórico".
 
 1. Na AltStore: **My Apps**, segure o Ventilador → **Deactivate** (libera a vaga na hora; os dados
    ficam guardados pela AltStore).
@@ -443,10 +501,12 @@ novo na nuvem e baixar o modelo de transcrição outra vez (~630 MB).
 
 - `project.yml` — projeto (XcodeGen); o `.xcodeproj` é gerado no GitHub Actions.
 - `App/` — app: `Motor/` (nuvem, transcrição local, voz, conversores, Drive, conta Google, histórico), `Telas/` (SwiftUI).
+- `site/`: a página de instalação pelo link assinado (publicada em estudio.frx9.com/instalar.html).
 - `site-google/` — página inicial e política de privacidade exigidas pelo Google (publicadas em estudio.frx9.com).
 - `Compartilhar/` — extensão de compartilhar: guarda o link/arquivo numa caixa do grupo de apps e abre o app.
 - `Compartilhado/` — caixa de entrada usada pelos dois.
-- `.github/workflows/build-ipa.yml` — compila e gera o IPA com assinatura provisória (a AltStore reassina).
+- `.github/workflows/build-ipa.yml` — compila, gera o IPA com assinatura provisória (a AltStore reassina) e o do link
+  assinado.
 
 Legenda: mesmas regras do site (até 90 caracteres e 7 s por bloco, quebra em pausa > 0,8 s e em
 fim de frase), e a mesma proteção contra loop de alucinação (12 trechos iguais seguidos).

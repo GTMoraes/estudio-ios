@@ -36,6 +36,7 @@ struct AjustesView: View {
                         .pickerStyle(.segmented)
                     }
                     CartaoPreparar()
+                    CartaoCopia()
                     CartaoOriginais()
                     CartaoArmazenamento()
                     modeloLocalCartao
@@ -156,11 +157,15 @@ struct CartaoPreparar: View {
     @Environment(Estudio.self) private var estudio
     @State private var prep = Preparacao.shared
     @State private var confirmar: Confirmacao?
+    @AppStorage("refazerSozinho") private var refazerSozinho = true
 
     var body: some View {
         Cartao(titulo: "Deixar o app pronto", icone: "bolt.badge.checkmark") {
-            Text("Todos os modelos que o app usa no iPhone ficam aqui: baixe e prepare agora para o primeiro trabalho começar na hora, ou apague para liberar espaço. Depois de instalar uma versão nova do app (ou atualizar o iOS), as preparações precisam ser refeitas.")
+            Text("Todos os modelos que o app usa no iPhone ficam aqui: baixe e prepare agora para o primeiro trabalho começar na hora, ou apague para liberar espaço.")
                 .font(.footnote).foregroundStyle(Tema.texto2)
+            Toggle("Refazer sozinho depois de atualizar", isOn: $refazerSozinho)
+            Text("Quando o app ou o iOS atualiza, o iPhone joga fora a compilação dos modelos (o download fica). Ligado, o app compila de novo sozinho: de madrugada, com o iPhone na tomada, ou assim que você abrir.")
+                .font(.caption).foregroundStyle(Tema.texto2)
             ForEach(Preparacao.Parte.allCases) { p in linha(p) }
             BotaoPrincipal(titulo: prep.ocupado ? "Preparando…" : prep.tudoPronto ? "Tudo pronto" : "Preparar tudo",
                            icone: prep.tudoPronto ? "checkmark.circle.fill" : "bolt.fill",
@@ -177,6 +182,7 @@ struct CartaoPreparar: View {
         }
         .confirmar($confirmar)
         .onAppear { prep.recarregar() }
+        .onChange(of: refazerSozinho) { PreparoNoturno.agendar(); prep.conferir(estudio) }
     }
 
     @ViewBuilder private func linha(_ p: Preparacao.Parte) -> some View {
@@ -423,6 +429,7 @@ struct CartaoOriginais: View {
 struct CartaoArmazenamento: View {
     @Environment(Estudio.self) private var estudio
     @State private var arquivos: [ArquivoGuardado] = []
+    @State private var audios: Int64 = 0         // cópias leves do áudio das transcrições (Falas)
     @State private var confirmar: Confirmacao?
 
     private var espaco: Int64 { arquivos.reduce(Int64(0)) { $0 + $1.bytes } }
@@ -479,12 +486,31 @@ struct CartaoArmazenamento: View {
                 Text("Deslize um arquivo para a esquerda para apagar só ele.")
                     .font(.caption).foregroundStyle(Tema.texto2)
             }
+            if audios > 0 {
+                Divider().overlay(Color.white.opacity(0.1))
+                HStack {
+                    Text("Áudio das transcrições: \(ByteCountFormatter.string(fromByteCount: audios, countStyle: .file))").font(.subheadline)
+                    Spacer()
+                    Button("Apagar", role: .destructive) {
+                        confirmar = Confirmacao(titulo: "Apagar o áudio guardado das transcrições?",
+                                                mensagem: "O texto e quem fala ficam. Sem o áudio, não dá mais para ouvir as falas nem separar as vozes dessas transcrições.") {
+                            Falas.apagarAudios(); atualizar()
+                        }
+                    }
+                    .buttonStyle(.glass)
+                }
+                Text("Cópia leve (mono) guardada com cada transcrição feita no iPhone, para ouvir e corrigir quem fala. Sai junto quando você apaga o resultado.")
+                    .font(.caption).foregroundStyle(Tema.texto2)
+            }
         }
         .onAppear { atualizar() }
         .confirmar($confirmar)
     }
 
-    private func atualizar() { arquivos = estudio.arquivosGuardados() }
+    private func atualizar() {
+        arquivos = estudio.arquivosGuardados()
+        audios = Falas.tamanhoDosAudios()
+    }
 
     private func limpar(_ manter: Int?) {
         estudio.limparResultados(manterDias: manter)

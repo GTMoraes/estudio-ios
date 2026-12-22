@@ -8,10 +8,11 @@ struct EditorLegenda: View {
     @Environment(Estudio.self) private var estudio
     @Environment(\.dismiss) private var fechar
     @Environment(\.displayScale) private var escalaTela
+    @Environment(\.scenePhase) private var fase
     let id: UUID
     var edicao: UUID? = nil          // abrir a versão guardada de um vídeo já gravado
 
-    enum Aba: String, CaseIterable { case blocos = "Blocos", estilo = "Estilo", posicao = "Posição" }
+    enum Aba: String, CaseIterable { case blocos = "Blocos", vozes = "Vozes", estilo = "Estilo", posicao = "Posição" }
 
     @State private var projeto = ProjetoLegenda()
     @State private var carregado = false
@@ -39,6 +40,9 @@ struct EditorLegenda: View {
     // bloco novo escrito à mão
     @State private var pedindoBloco = false
     @State private var textoNovo = ""
+    // quem fala
+    @State private var vozes: Vozes?
+    @State private var identificacao = Identificacao()
 
     struct Editado: Identifiable { let id: Int }
 
@@ -93,11 +97,10 @@ struct EditorLegenda: View {
             player.pause()
             if let observador { player.removeTimeObserver(observador) }
             observador = nil
-                if carregado {
-                estudio.salvarLegenda(id, projeto)
-                Originais.gravarHistorico(id, passado: passado, futuro: futuro)
-            }
+            identificacao.cancelar()
+            guardar()
         }
+        .onChange(of: fase) { _, nova in if nova == .background { guardar() } }      // fora da tela, o iOS pode fechar o app
         .sheet(item: $editando) { e in
             EditarBlocoLegenda(projeto: projeto, bloco: e.id,
                                salvar: { projeto = $0 },
@@ -115,6 +118,13 @@ struct EditorLegenda: View {
         } message: { Text(aviso ?? "") }
         .confirmar($confirmar)
         .preferredColorScheme(.dark)
+    }
+
+    private func guardar() {
+        guard carregado else { return }
+        vozes?.gravar(Originais.arquivo(id, Originais.nomeVozes))
+        estudio.salvarLegenda(id, projeto)
+        Originais.gravarHistorico(id, passado: passado, futuro: futuro)
     }
 
     // MARK: desfazer, refazer, bloco novo
@@ -194,14 +204,16 @@ struct EditorLegenda: View {
             }
             if let k, bs.indices.contains(k) {
                 let b = bs[k]
+                let q = projeto.naTela(k, bs)                // com "Fulano:" e a cor da pessoa, se for o caso
                 let noAr = a?.bloco == k
                 // parado fora do bloco (ou na aba Posição): a legenda inteira, sem animação
-                let palavraAtiva: Int? = projeto.estilo.usaPalavra ? (noAr ? a?.palavra : b.indices.count - 1) : nil
+                let falada: Int? = noAr ? a?.palavra : b.indices.count - 1
+                let palavraAtiva: Int? = projeto.estilo.usaPalavra ? falada.map { $0 + q.desloca } : nil
                 let anim = animacao(b, noAr: noAr, palavra: a?.palavra ?? 0)
-                let saida = DesenhoLegenda.desenhar(Array(projeto.palavras[b.indices]), ativa: palavraAtiva,
-                                                    estilo: projeto.estilo, linhasMax: projeto.linhas,
+                let saida = DesenhoLegenda.desenhar(q.palavras, ativa: palavraAtiva,
+                                                    estilo: projeto.estilo, linhasMax: q.linhas,
                                                     tela: CGSize(width: tam.width * escalaTela, height: tam.height * escalaTela),
-                                                    escalaAtiva: anim.escalaPalavra)
+                                                    escalaAtiva: anim.escalaPalavra, cores: q.cores)
                 if let saida {
                     Image(decorative: saida.imagem, scale: escalaTela)
                         .overlay {
@@ -298,6 +310,9 @@ struct EditorLegenda: View {
         do { u = try await estudio.videoDaLegenda(id) }
         catch { semVideo = true; motivo = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription; return }
         projeto = p
+        vozes = Vozes.ler(Originais.arquivo(id, Originais.nomeVozes))
+        // acabou de separar as vozes e ninguém tem nome ainda: começa por aí
+        if edicao == nil, p.variosFalantes, (p.falantes ?? []).allSatisfy(\.semNome), !p.temCorrecoes { aba = .vozes }
         // o desfazer/refazer continua de onde parou da última vez
         if let h = Originais.lerHistorico(id) { passado = h.passado; futuro = h.futuro }
         if edicao != nil, let emAndamento = Originais.lerProjeto(id), emAndamento != p {
@@ -330,9 +345,22 @@ struct EditorLegenda: View {
     @ViewBuilder private var painel: some View {
         switch aba {
         case .blocos: abaBlocos
+        case .vozes:
+            ScrollView {
+                PainelFalantes(projeto: $projeto, vozes: $vozes, identificacao: identificacao, naLegenda: true,
+                               ouvir: { a, b in tocarTrecho(a, b) }, identificar: identificar)
+                    .padding(.horizontal).padding(.bottom, 24)
+            }
         case .estilo: ScrollView { PainelEstiloLegenda(projeto: $projeto).padding(.horizontal).padding(.bottom, 24) }
         case .posicao: ScrollView { abaPosicao.padding(.horizontal).padding(.bottom, 24) }
         }
+    }
+
+    /// Separa as vozes do vídeo, sem transcrever de novo.
+    private func identificar(_ p: ProjetoLegenda, _ pessoas: Int,
+                             _ avisar: @escaping Identificacao.Avisar) async throws -> (projeto: ProjetoLegenda, vozes: Vozes) {
+        player.pause()
+        return try await estudio.identificarFalantes(p, em: try await estudio.videoDaLegenda(id), pessoas: pessoas, avisar: avisar)
     }
 
     private var abaBlocos: some View {
@@ -371,12 +399,20 @@ struct EditorLegenda: View {
                 .onChange(of: atual) { _, novo in
                     if tocando, let novo, bs.indices.contains(novo) { withAnimation { rolo.scrollTo(bs[novo].id, anchor: .center) } }
                 }
+                .onChange(of: selecionado) { _, novo in      // "Próxima dúvida" pode estar longe na lista
+                    if let novo, !tocando { withAnimation { rolo.scrollTo(novo, anchor: .center) } }
+                }
             }
             HStack(spacing: 8) {
                 botaoFerramenta("Novo bloco em \(relogio(tempo))", "plus") { player.pause(); textoNovo = ""; pedindoBloco = true }
             }
             .padding(.horizontal)
+            BarraDeDuvidas(projeto: projeto, blocos: bs, selecionado: selecionado) { b in
+                selecionado = b.id
+                tocarTrecho(b.inicio, b.fimExibicao)
+            }
             if let s = selecionado, let b = bs.first(where: { $0.id == s }) {
+                if projeto.temFalantes { MenuQuemFala(projeto: $projeto, bloco: b).padding(.horizontal) }
                 HStack(spacing: 8) {
                     botaoFerramenta("Editar", "pencil") { player.pause(); editando = Editado(id: b.id) }
                     botaoFerramenta("Tocar", "play.circle") { tocarTrecho(b.inicio, b.fimExibicao) }
@@ -401,7 +437,10 @@ struct EditorLegenda: View {
             HStack(alignment: .top, spacing: 10) {
                 Text(relogio(b.inicio)).font(.caption.monospacedDigit()).foregroundStyle(Tema.texto2)
                     .frame(width: 52, alignment: .leading)
-                Text(projeto.texto(b)).font(.subheadline).multilineTextAlignment(.leading)
+                VStack(alignment: .leading, spacing: 3) {
+                    EtiquetaFalante(projeto: projeto, bloco: b)
+                    Text(projeto.texto(b)).font(.subheadline).multilineTextAlignment(.leading)
+                }
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, 12).padding(.vertical, 9)

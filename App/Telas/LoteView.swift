@@ -20,6 +20,7 @@ struct PainelLoteVideos: View {
     @State private var acao: Acao = .converter
     @State private var idioma = UserDefaults.standard.string(forKey: "idioma") ?? "pt"
     @State private var padraoTrans = PadraoNome.ler(.transcricao)
+    @State private var quemFala: Int?
 
     enum Acao: String, CaseIterable, Identifiable {
         case converter = "Converter", transcrever = "Transcrever"
@@ -80,6 +81,7 @@ struct PainelLoteVideos: View {
                 Text("Detectar").tag("auto")
             }
             .pickerStyle(.segmented)
+            OpcaoQuemFala(pessoas: $quemFala, nota: "Vale para todos. O lote não para para perguntar: sai “Pessoa 1”, “Pessoa 2”, e você dá os nomes depois, em cada arquivo.")
             Text("Roda no Neural Engine do iPhone, sem internet, um arquivo por vez. Cada um sai com o seu texto (.txt) e a sua legenda com tempos (.srt), todos no mesmo resultado.")
                 .font(.footnote).foregroundStyle(Tema.texto2)
         }
@@ -115,7 +117,7 @@ struct PainelLoteVideos: View {
             Estudio.MidiaParaTranscrever(url: u, nome: u.lastPathComponent, data: datas[u] ?? Date())
         }
         PadraoNome.gravar(padraoTrans, .transcricao)
-        estudio.transcreverLote(midias, idioma: idioma, padrao: padraoTrans)
+        estudio.transcreverLote(midias, idioma: idioma, padrao: padraoTrans, quemFala: quemFala)
         // os que não abriram não vão junto: apaga
         erros.keys.forEach { try? FileManager.default.removeItem(at: $0) }
         fechar()

@@ -15,6 +15,10 @@ struct PalavraLegenda: Codable, Equatable {
     var fimDeBloco = false
     var quebraDepois = false         // quebra de linha manual depois desta palavra
     var abreTrecho: Bool?            // primeira palavra de um trecho do transcritor (começo de frase falada)
+    // quem fala (Falantes.swift); nil = projeto sem identificação
+    var falante: Int?
+    var falanteFixo: Bool?           // escolhido à mão: a revisão automática não mexe
+    var duvida: Bool?                // a voz ficou quase tão perto de outra pessoa
 }
 
 struct EstiloLegenda: Codable, Equatable {
@@ -112,6 +116,11 @@ struct ProjetoLegenda: Codable, Equatable {
     var estilo = EstiloLegenda()
     var palavrasPorBloco = 0         // 0 = por frase
     var linhas = 2
+    // quem fala (opcionais: os projetos já salvos continuam abrindo). As contas estão em Falantes.swift.
+    var falantes: [Falante]?
+    var corPorFalante: Bool?         // cada pessoa com a sua cor no vídeo
+    var nomeNaLegenda: String?       // "Fulano:" na frente: nil = não, "troca" = quando muda a pessoa, "sempre"
+    var nomeNoTexto: Bool?           // transcrição: nomes no .txt (nil = sim)
 
     // MARK: blocos
 
@@ -149,11 +158,18 @@ struct ProjetoLegenda: Codable, Equatable {
         return l.isUppercase
     }
 
-    private func fechaFrase(_ i: Int, temMarcas: Bool) -> Bool {
+    /// A frase falada termina na palavra `i`? (pontuação, pausa ou começo de outro trecho)
+    func terminaFrase(_ i: Int, temMarcas: Bool) -> Bool {
         if let u = palavras[i].texto.last, Self.fimDeFrase.contains(u) { return true }
         guard i + 1 < palavras.count else { return true }
         if palavras[i + 1].inicio - palavras[i].fim > 0.7 { return true }
         return abreFrase(i + 1, temMarcas: temMarcas)
+    }
+
+    /// Para os blocos, a troca de pessoa também fecha: um bloco nunca mistura duas.
+    private func fechaFrase(_ i: Int, temMarcas: Bool) -> Bool {
+        if i + 1 < palavras.count, palavras[i].falante != palavras[i + 1].falante { return true }
+        return terminaFrase(i, temMarcas: temMarcas)
     }
 
     /// Remonta os blocos (por frase ou por número de palavras). Apaga divisões e quebras manuais.
@@ -204,11 +220,19 @@ struct ProjetoLegenda: Codable, Equatable {
         palavras[i].quebraDepois = false
     }
 
-    /// Junta o bloco com o seguinte.
+    /// Junta o bloco com o seguinte. Se o seguinte é de outra pessoa, o bloco todo fica com a deste.
     mutating func juntar(_ b: BlocoLegenda) {
         let u = b.indices.upperBound - 1
         guard u < palavras.count - 1 else { return }
         palavras[u].fimDeBloco = false
+        for i in (u + 1)..<palavras.count {
+            if palavras[i].falante != palavras[u].falante {
+                palavras[i].falante = palavras[u].falante
+                palavras[i].falanteFixo = true
+                palavras[i].duvida = nil
+            }
+            if palavras[i].fimDeBloco { break }
+        }
     }
 
     mutating func apagar(_ b: BlocoLegenda) {
@@ -238,11 +262,14 @@ struct ProjetoLegenda: Codable, Equatable {
         let ini = b.inicio, fim = b.fim
         let pesos = novas.map { Double($0.0.count + 1) }
         let total = pesos.reduce(0, +)
+        let antiga = palavras[b.indices.lowerBound]          // o começo de frase e quem fala continuam os mesmos
         var t = ini
         var lista: [PalavraLegenda] = []
         for (k, n) in novas.enumerated() {
             let d = (fim - ini) * pesos[k] / total
-            lista.append(PalavraLegenda(texto: n.0, inicio: t, fim: t + d, fimDeBloco: k == novas.count - 1, quebraDepois: n.1))
+            lista.append(PalavraLegenda(texto: n.0, inicio: t, fim: t + d, fimDeBloco: k == novas.count - 1, quebraDepois: n.1,
+                                        abreTrecho: k == 0 ? antiga.abreTrecho : antiga.abreTrecho.map { _ in false },
+                                        falante: antiga.falante, falanteFixo: antiga.falanteFixo, duvida: antiga.duvida))
             t += d
         }
         palavras.replaceSubrange(b.indices, with: lista)
@@ -269,12 +296,14 @@ struct ProjetoLegenda: Codable, Equatable {
         let fim = max(ini + 0.1, min(teto, ini + querida))
         let pesos = novas.map { Double($0.0.count + 1) }
         let total = pesos.reduce(0, +)
+        // quem fala: a pessoa de antes (dá para trocar depois)
+        let quem = pos > 0 ? palavras[pos - 1].falante : palavras.first?.falante
         var c = ini
         var lista: [PalavraLegenda] = []
         for (k, n) in novas.enumerated() {
             let d = (fim - ini) * pesos[k] / total
             lista.append(PalavraLegenda(texto: n.0, inicio: c, fim: c + d, fimDeBloco: k == novas.count - 1,
-                                        quebraDepois: n.1, abreTrecho: k == 0))
+                                        quebraDepois: n.1, abreTrecho: k == 0, falante: quem))
             c += d
         }
         if pos > 0 { palavras[pos - 1].fimDeBloco = true; palavras[pos - 1].quebraDepois = false }
@@ -330,7 +359,9 @@ struct ProjetoLegenda: Codable, Equatable {
             let comTempo = s.palavras.filter { !$0.texto.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
             if comTempo.isEmpty {
                 // sem tempo por palavra: reparte o trecho pelo tamanho das palavras
-                let ps = s.texto.split(separator: " ").map(String.init)
+                let primeira = p.palavras.count
+                defer { if primeira < p.palavras.count { p.palavras[primeira].abreTrecho = true } }
+                let ps = s.texto.split(whereSeparator: { $0 == " " || $0 == "\n" }).map(String.init)
                 let total = Double(ps.reduce(0) { $0 + $1.count + 1 })
                 var t = s.inicio
                 for w in ps where total > 0 {
@@ -357,18 +388,25 @@ struct ProjetoLegenda: Codable, Equatable {
     }
 
     var srt: String {
-        blocos.enumerated().map { k, b in
-            "\(k + 1)\n\(Legenda.tempo(b.inicio)) --> \(Legenda.tempo(b.fimExibicao))\n\(texto(b))\n"
+        let bs = blocos
+        return bs.enumerated().map { k, b in
+            let nome = nomeNoBloco(k, bs).map { $0 + ": " } ?? ""
+            return "\(k + 1)\n\(Legenda.tempo(b.inicio)) --> \(Legenda.tempo(b.fimExibicao))\n\(nome)\(texto(b))\n"
         }.joined(separator: "\n")
     }
 
-    var textoCorrido: String { blocos.map { texto($0).replacingOccurrences(of: "\n", with: " ") }.joined(separator: "\n") }
+    /// Com mais de uma pessoa, o texto diz quem fala; senão, um bloco por linha.
+    var textoCorrido: String {
+        if variosFalantes { return textoComFalantes }
+        return blocos.map { texto($0).replacingOccurrences(of: "\n", with: " ") }.joined(separator: "\n")
+    }
 }
 
 // MARK: - originais guardados (para "Editar novamente" e para o editor de legenda)
 
 enum Originais {
     static let nomeProjeto = "legenda.json"
+    static let nomeVozes = "vozes.json"          // a impressão das vozes (Falantes.swift)
 
     static var raiz: URL {
         var u = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -443,6 +481,15 @@ enum EstilosSalvos {
         var linhas: Int
     }
     private static let chave = "estilosDeLegenda"
+    static var chaveGuardada: String { chave }
+
+    /// Junta os estilos de uma cópia do histórico (os que já estão aqui, pelo identificador ou pelo nome, ficam).
+    static func juntar(_ d: Data) {
+        var l = lerSalvos()
+        for n in (try? JSONDecoder().decode([Salvo].self, from: d)) ?? []
+        where !l.contains(where: { $0.id == n.id || $0.nome.caseInsensitiveCompare(n.nome) == .orderedSame }) { l.append(n) }
+        gravar(l)
+    }
 
     private static func lerSalvos() -> [Salvo] {
         guard let d = UserDefaults.standard.data(forKey: chave) else { return [] }

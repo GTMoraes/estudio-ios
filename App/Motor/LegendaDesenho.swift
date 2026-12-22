@@ -58,8 +58,9 @@ enum DesenhoLegenda {
     /// ativa: a palavra que está sendo falada (índice no bloco). escalaAtiva: tamanho dela (o "pulo").
     /// Com `estilo.revela`, as palavras depois da ativa não são desenhadas (o lugar delas fica guardado,
     /// então o texto não anda quando a próxima aparece).
+    /// cores: a cor de cada palavra ("#RRGGBB"), para uma cor por pessoa; nil = a do estilo em todas.
     static func desenhar(_ palavras: [PalavraLegenda], ativa: Int?, estilo e: EstiloLegenda,
-                         linhasMax: Int, tela: CGSize, escalaAtiva: CGFloat = 1) -> Saida? {
+                         linhasMax: Int, tela: CGSize, escalaAtiva: CGFloat = 1, cores: [String]? = nil) -> Saida? {
         guard !palavras.isEmpty, tela.width > 4, tela.height > 4 else { return nil }
         let textos = palavras.map { e.maiusculas ? $0.texto.uppercased() : $0.texto }
         let lado = min(tela.width, tela.height)
@@ -129,7 +130,14 @@ enum DesenhoLegenda {
         }
 
         let kern = CGFloat(e.espacoLetras) * fs
-        let cor = UIColor(hex: e.cor), corAtiva = UIColor(hex: e.corDestaque), corCont = UIColor(hex: e.corContorno)
+        let corCont = UIColor(hex: e.corContorno)
+        func hexDa(_ i: Int) -> String { cores.flatMap { i < $0.count ? $0[i] : nil } ?? e.cor }
+        // a palavra falada precisa se distinguir: numa pessoa com a mesma cor do destaque, ela fica branca
+        func corDa(_ i: Int) -> UIColor {
+            guard i == ativa && e.destaque else { return UIColor(hex: hexDa(i)) }
+            let igual = cores != nil && hexDa(i).caseInsensitiveCompare(e.corDestaque) == .orderedSame
+            return igual ? .white : UIColor(hex: e.corDestaque)
+        }
         let fmt = UIGraphicsImageRendererFormat()
         fmt.scale = 1; fmt.opaque = false; fmt.preferredRange = .standard
         let img = UIGraphicsImageRenderer(size: tamanho, format: fmt).image { r in
@@ -171,7 +179,7 @@ enum DesenhoLegenda {
             if e.sombra && contorno <= 0 { sombra() }
             for (i, p) in pontos where visivel(i) {
                 let attrs: [NSAttributedString.Key: Any] = [.font: f, .kern: kern,
-                                                            .foregroundColor: (i == ativa && e.destaque) ? corAtiva : cor]
+                                                            .foregroundColor: corDa(i)]
                 palavra(i, p) { (textos[i] as NSString).draw(at: p, withAttributes: attrs) }
             }
             c.restoreGState()
@@ -224,9 +232,10 @@ final class PintorLegenda: @unchecked Sendable {
         let chave = a.bloco * 100_000 + (e.usaPalavra ? a.palavra + 1 : 0) * 32 + degrau
         var guardada = guardadas[chave]
         if guardada == nil {
-            guard let s = DesenhoLegenda.desenhar(Array(projeto.palavras[b.indices]), ativa: e.usaPalavra ? a.palavra : nil,
-                                                  estilo: e, linhasMax: projeto.linhas, tela: tela,
-                                                  escalaAtiva: 1 + CGFloat(degrau) * 0.03) else { return nil }
+            let q = projeto.naTela(a.bloco, blocos)          // com "Fulano:" e a cor da pessoa, se for o caso
+            guard let s = DesenhoLegenda.desenhar(q.palavras, ativa: e.usaPalavra ? a.palavra + q.desloca : nil,
+                                                  estilo: e, linhasMax: q.linhas, tela: tela,
+                                                  escalaAtiva: 1 + CGFloat(degrau) * 0.03, cores: q.cores) else { return nil }
             let img = CIImage(cgImage: s.imagem)
                 .transformed(by: CGAffineTransform(translationX: s.quadro.minX, y: tela.height - s.quadro.maxY))
             guardada = (img, CGPoint(x: s.quadro.midX, y: tela.height - s.quadro.midY))

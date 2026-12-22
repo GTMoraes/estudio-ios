@@ -59,8 +59,11 @@ struct ResultadosView: View {
                 }
             }
             .onChange(of: estudio.trabalhosCriados) { caminho = NavigationPath() }
-            .onChange(of: estudio.abrirLegenda) { _, novo in
+            .onChange(of: estudio.abrirLegenda, initial: true) { _, novo in      // initial: a aba pode nascer com o pedido já feito
                 if let novo { caminho = NavigationPath([novo]) }       // abre o item; ele abre o editor
+            }
+            .onChange(of: estudio.abrirFalas, initial: true) { _, novo in
+                if let novo { caminho = NavigationPath([novo]) }       // abre o item; ele abre "Quem fala"
             }
             .navigationDestination(for: Drive.Item.self) { p in
                 PastaDrive(pasta: p, fechar: { caminho = NavigationPath() }).telaEscura()
@@ -135,6 +138,14 @@ struct LinhaItem: View {
     }
 }
 
+private extension View {
+    /// Conta o editor em tela cheia enquanto ele está aberto (Estudio.podeAbrir).
+    func contado(_ estudio: Estudio) -> some View {
+        onAppear { estudio.editoresAbertos += 1 }
+            .onDisappear { estudio.editoresAbertos = max(0, estudio.editoresAbertos - 1) }
+    }
+}
+
 struct DetalheView: View {
     @Environment(Estudio.self) private var estudio
     @Environment(\.dismiss) private var voltar
@@ -154,6 +165,11 @@ struct DetalheView: View {
     /// O vídeo incompatível é HEVC com etiqueta "hev1": resolve trocando a etiqueta, sem converter.
     @State private var soEtiqueta = false
     @State private var confirmar: Confirmacao?
+    // transcrição: quem fala em cada arquivo
+    @State private var falas: [LinhaFalas] = []
+    @State private var falasAbertas: FalasAbertas?
+
+    struct FalasAbertas: Identifiable { let id: Int }
 
     var body: some View {
         if let item = estudio.historico.item(id) {
@@ -192,6 +208,8 @@ struct DetalheView: View {
                                 Text("Pede o mesmo link de novo, com as mesmas opções.")
                                     .font(.caption).foregroundStyle(Tema.texto2)
                             }
+                        } else if let nota = item.nota {
+                            Label(nota, systemImage: "exclamationmark.triangle.fill").font(.footnote).foregroundStyle(.yellow)
                         }
                     }
 
@@ -200,6 +218,9 @@ struct DetalheView: View {
                     }
                     if item.estado == .pronto, item.tipo == .legenda {
                         PainelLegendaResultado(item: item, abrirEditor: { editor = EditorAberto(edicao: $0) })
+                    }
+                    if item.estado == .pronto, item.tipo == .transcricao, !falas.isEmpty {
+                        PainelFalasResultado(linhas: falas, abrir: { falasAbertas = FalasAbertas(id: $0) })
                     }
                     if item.estado == .pronto, let formato = incompativel {
                         Cartao {
@@ -346,6 +367,8 @@ struct DetalheView: View {
             .telaEscura()
             .navigationTitle(tituloTipo(item.tipo))
             .navigationBarTitleDisplayMode(.inline)
+            .onAppear { estudio.itemAberto = id }
+            .onDisappear { if estudio.itemAberto == id { estudio.itemAberto = nil } }
             .task(id: item.estado.rawValue + "|" + item.arquivos.joined(separator: "|")) {
                 var achado: String?
                 var etiqueta = false
@@ -359,21 +382,25 @@ struct DetalheView: View {
                 incompativel = achado
                 soEtiqueta = etiqueta
             }
-            .task(id: item.estado) {
-                if item.tipo == .transcricao, item.estado == .pronto,
-                   let txt = item.arquivos.first(where: { $0.hasSuffix(".txt") }) {
+            .task(id: "\(item.estado.rawValue)|\(estudio.falasSalvas)") {
+                guard item.tipo == .transcricao, item.estado == .pronto else { return }
+                if let txt = item.arquivos.first(where: { $0.hasSuffix(".txt") }) {
                     texto = try? String(contentsOf: item.url(txt), encoding: .utf8)
                 }
+                let qual = id
+                falas = await Task.detached(priority: .userInitiated) { LinhaFalas.ler(qual) }.value
             }
             .alert("Aviso", isPresented: Binding(get: { aviso != nil }, set: { if !$0 { aviso = nil } })) {
                 Button("OK", role: .cancel) {}
             } message: { Text(aviso ?? "") }
             .confirmar($confirmar)
-            .fullScreenCover(item: $editor) { e in EditorLegenda(id: id, edicao: e.edicao) }
-            .fullScreenCover(item: $editorVideo) { e in EditorVideoView(aberto: e) {} }
+            .fullScreenCover(item: $editor) { e in EditorLegenda(id: id, edicao: e.edicao).contado(estudio) }
+            .fullScreenCover(item: $editorVideo) { e in EditorVideoView(aberto: e) {}.contado(estudio) }
+            .fullScreenCover(item: $falasAbertas) { f in EditorFalas(item: id, numero: f.id).contado(estudio) }
             // legenda que acabou de ser transcrita: entra direto no editor
             .task { abrirSePedido() }
             .onChange(of: estudio.abrirLegenda) { abrirSePedido() }
+            .onChange(of: estudio.abrirFalas) { abrirSePedido() }
         } else {
             ContentUnavailableView("Item apagado", systemImage: "trash").telaEscura()
         }
@@ -414,6 +441,10 @@ struct DetalheView: View {
     }
 
     private func abrirSePedido() {
+        if estudio.abrirFalas == id {
+            estudio.abrirFalas = nil
+            if falasAbertas == nil { falasAbertas = FalasAbertas(id: 0) }
+        }
         guard estudio.abrirLegenda == id else { return }
         estudio.abrirLegenda = nil
         if editor == nil { editor = EditorAberto(edicao: nil) }

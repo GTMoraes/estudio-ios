@@ -32,6 +32,8 @@ targets:
       - target: Compartilhar
       - package: Argmax
         product: WhisperKit
+      - package: Argmax
+        product: SpeakerKit       # separa as vozes (quem fala)
       # ONNX Runtime 1.19.2: baixado por scripts/baixar-onnxruntime.sh (o pacote Swift da Microsoft saiu do ar).
       # Não subir: da 1.2x em diante o iPhone 17 estoura a memória (ver App/MotorVoz/ort/LEIA-ME.txt).
       - framework: vendor-ort/onnxruntime.xcframework
@@ -67,6 +69,7 @@ targets:
           - processing
         BGTaskSchedulerPermittedIdentifiers:
           - com.gtm.estudio.trabalho.*
+          - com.gtm.estudio.preparar     # recompila os modelos de madrugada, depois de uma atualização
         LSSupportsOpeningDocumentsInPlace: true
         NSPhotoLibraryAddUsageDescription: Para salvar no Fotos os vídeos e as imagens que você converter ou baixar.
         NSPhotoLibraryUsageDescription: Para buscar de novo o vídeo original na galeria quando você toca em "Editar novamente", sem o app guardar uma cópia.

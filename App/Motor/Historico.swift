@@ -29,6 +29,8 @@ struct Item: Codable, Identifiable, Equatable {
     var reedicao: Retomada?                // conversão pronta: os ajustes usados; o original fica em Originais/<id>
     var convertendoLocal: Bool?            // "Converter para o iPhone" rodando no aparelho (se o app fechar, o item volta a pronto)
     var edicoes: [EdicaoLegenda]?          // legenda: vídeos já gravados com legenda (o mais novo primeiro)
+    var quemFala: Int?                     // transcrição: identificar quem fala (nil = não; 0 = automático; n = pessoas)
+    var nota: String?                      // aviso de algo que não impediu o resultado
 
     var pasta: URL { Historico.pastaResultados.appendingPathComponent(id.uuidString, isDirectory: true) }
     func url(_ nome: String) -> URL { pasta.appendingPathComponent(nome) }
@@ -91,6 +93,7 @@ struct Retomada: Codable, Equatable {
     var procedencias: [Procedencia?]?     // de onde veio cada entrada (para buscar o original de novo)
     var edicao: ProjetoEdicao?            // editor de vídeo: os trechos (fontes = entradas, na mesma ordem)
     var modoEdicao: ModoGravacaoEdicao?
+    var quemFala: Int?                    // transcrição, legenda e lote: como em Item.quemFala
 }
 
 /// Um pedido feito a partir de um link (baixar ou transcrever), guardado para repetir.
@@ -151,6 +154,15 @@ final class Historico {
         salvar()
     }
 
+    /// Itens trazidos de uma cópia (CopiaHistorico): entram os que ainda não estão aqui, pela data.
+    func juntar(_ novos: [Item]) {
+        let tem = Set(itens.map(\.id))
+        let faltam = novos.filter { !tem.contains($0.id) }
+        guard !faltam.isEmpty else { return }
+        itens = (itens + faltam).sorted { $0.criado > $1.criado }
+        salvar()
+    }
+
     func atualizar(_ id: UUID, salvarAgora: Bool = true, _ mudar: (inout Item) -> Void) {
         guard let k = itens.firstIndex(where: { $0.id == id }) else { return }
         mudar(&itens[k])
@@ -162,6 +174,7 @@ final class Historico {
         try? FileManager.default.removeItem(at: i.pasta)
         Trabalhos.apagar(id)
         Originais.apagar(id)
+        Falas.apagar(id)
         itens.removeAll { $0.id == id }
         salvar()
     }

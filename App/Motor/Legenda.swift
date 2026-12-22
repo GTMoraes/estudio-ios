@@ -49,6 +49,26 @@ enum Legenda {
         return String(format: "%02d:%02d:%02d,%03d", s / 3600, s % 3600 / 60, s % 60, ms)
     }
 
+    /// Lê um .srt (o que vem da nuvem): cada legenda vira um trecho, sem o tempo de cada palavra.
+    static func lerSrt(_ texto: String) -> [Segmento] {
+        let limpo = texto.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\u{FEFF}", with: "")
+        return limpo.components(separatedBy: "\n\n").compactMap { bloco -> Segmento? in
+            let linhas = bloco.components(separatedBy: "\n")
+            guard let k = linhas.firstIndex(where: { $0.contains("-->") }) else { return nil }
+            let tempos = linhas[k].components(separatedBy: "-->").map(segundos)
+            guard tempos.count == 2, let a = tempos[0], let b = tempos[1] else { return nil }
+            let t = linhas.dropFirst(k + 1).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+            return t.isEmpty ? nil : Segmento(inicio: a, fim: max(a, b), texto: t, palavras: [])
+        }
+    }
+
+    /// "00:01:02,345" em segundos (o que vier depois de um espaço, como a posição na tela, não conta).
+    private static func segundos(_ t: String) -> Double? {
+        let partes = (t.split(separator: " ").first ?? "").replacingOccurrences(of: ",", with: ".").components(separatedBy: ":")
+        guard partes.count == 3, let h = Double(partes[0]), let m = Double(partes[1]), let s = Double(partes[2]) else { return nil }
+        return h * 3600 + m * 60 + s
+    }
+
     static func hms(_ t: Double) -> String {
         let s = Int(max(0, t))
         return String(format: "%02d:%02d:%02d", s / 3600, s % 3600 / 60, s % 60)

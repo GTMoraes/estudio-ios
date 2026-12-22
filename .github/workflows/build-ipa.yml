@@ -1,5 +1,12 @@
 name: Gerar IPA
 
+# A cada push saem dois IPAs, no mesmo Release:
+#  - Estudio.ipa, sem assinatura: a AltStore assina e instala;
+#  - Estudio-assinado.ipa (link assinado): assinado pela conta paga, para os iPhones registrados nela. É o mesmo
+#    identificador e a mesma equipe do app do TestFlight, então instala por cima e mantém os dados. Instala por
+#    https://estudio.frx9.com/instalar.html (site/instalar.html), sem passar pelo App Store Connect.
+# O link assinado usa os secrets ASC_KEY_ID, ASC_ISSUER_ID, ASC_KEY_P8, APPLE_TEAM_ID, DIST_P12 e DIST_P12_SENHA.
+# Sem eles, ou se a assinatura falhar, o IPA da AltStore sai do mesmo jeito.
 on:
   push:
   workflow_dispatch:
@@ -69,6 +76,7 @@ jobs:
             -derivedDataPath build \
             -skipPackagePluginValidation -skipMacroValidation \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            CURRENT_PROJECT_VERSION=${{ github.run_number }} \
             build 2>&1 | tee xcodebuild.log | grep -E "error:|warning: .*deprecated|BUILD (SUCCEEDED|FAILED)" || true
           grep -q "BUILD SUCCEEDED" xcodebuild.log
 
@@ -84,6 +92,77 @@ jobs:
           zip -qry Estudio.ipa Payload
           ls -la Estudio.ipa
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Assinar pela sua conta (link assinado)
+        id: assinado
+        continue-on-error: true
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          DIST_P12: ${{ secrets.DIST_P12 }}
+          DIST_P12_SENHA: ${{ secrets.DIST_P12_SENHA }}
+        run: |
+          for v in ASC_KEY_ID ASC_ISSUER_ID ASC_KEY_P8 APPLE_TEAM_ID DIST_P12 DIST_P12_SENHA; do
+            [ -n "${!v}" ] || { echo "::warning::sem o secret $v: só o IPA da AltStore"; exit 0; }
+          done
+          set -euo pipefail
+          pip install -q PyJWT cryptography
+          KC="$RUNNER_TEMP/link.keychain-db"
+          trap 'security delete-keychain "$KC" 2>/dev/null || true; rm -f "$RUNNER_TEMP/dist.p12"' EXIT
+
+          # certificado num chaveiro temporário (o mesmo caminho do TestFlight)
+          echo "$DIST_P12" | tr -d ' \r\n' | base64 --decode > "$RUNNER_TEMP/dist.p12"
+          KP=$(uuidgen)
+          security create-keychain -p "$KP" "$KC"
+          security set-keychain-settings -lut 21600 "$KC"
+          security unlock-keychain -p "$KP" "$KC"
+          curl -fsSL -o "$RUNNER_TEMP/wwdr.cer" https://www.apple.com/certificateauthority/AppleWWDRCAG3.cer
+          security import "$RUNNER_TEMP/wwdr.cer" -k "$KC" -A || true
+          security import "$RUNNER_TEMP/dist.p12" -P "$DIST_P12_SENHA" -A -f pkcs12 -k "$KC"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KP" "$KC" > /dev/null
+          security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+          ID=$(security find-identity -v -p codesigning "$KC" | awk '/Distribution/ && !n++ {print $2}')
+          [ -n "$ID" ] || { echo "::error::não achei o certificado de distribuição no DIST_P12"; exit 1; }
+
+          # perfis ad hoc (os iPhones registrados na conta) e as permissões
+          python scripts/asc.py adhoc "$RUNNER_TEMP/adhoc" "$RUNNER_TEMP/dist.p12" "$DIST_P12_SENHA" com.gtm.estudio com.gtm.estudio.compartilhar
+
+          # o mesmo app que acabou de ser compilado, assinado de dentro para fora
+          mkdir -p assinado/Payload
+          cp -R build/Build/Products/Release-iphoneos/Estudio.app assinado/Payload/
+          A=assinado/Payload/Estudio.app
+          X="$A/PlugIns/Compartilhar.appex"
+          cp "$RUNNER_TEMP/adhoc/com.gtm.estudio.mobileprovision" "$A/embedded.mobileprovision"
+          cp "$RUNNER_TEMP/adhoc/com.gtm.estudio.compartilhar.mobileprovision" "$X/embedded.mobileprovision"
+          ASSINA=(codesign --force --sign "$ID" --keychain "$KC" --timestamp=none)
+          for F in "$A"/Frameworks/*; do
+            if [ -e "$F" ]; then "${ASSINA[@]}" "$F"; fi
+          done
+          "${ASSINA[@]}" --entitlements "$RUNNER_TEMP/adhoc/com.gtm.estudio.compartilhar.entitlements" "$X"
+          "${ASSINA[@]}" --entitlements "$RUNNER_TEMP/adhoc/com.gtm.estudio.entitlements" "$A"
+          codesign --verify --deep --strict --verbose=2 "$A"
+          python scripts/asc.py conferir "$A" "$APPLE_TEAM_ID"
+          (cd assinado && zip -qry ../Estudio-assinado.ipa Payload)
+          ls -la Estudio-assinado.ipa
+
+          # o manifest que o iPhone lê para instalar pelo link
+          VER=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$A/Info.plist")
+          IPA="https://github.com/${GITHUB_REPOSITORY}/releases/download/build-${GITHUB_RUN_NUMBER}/Estudio-assinado.ipa"
+          VER="$VER" IPA="$IPA" python - <<'PY'
+          import os, plistlib
+          with open("manifest.plist", "wb") as f:
+              plistlib.dump({"items": [{
+                  "assets": [{"kind": "software-package", "url": os.environ["IPA"]}],
+                  "metadata": {"bundle-identifier": "com.gtm.estudio", "bundle-version": os.environ["VER"],
+                               "kind": "software", "title": "Estúdio"}}]}, f)
+          PY
+          cat manifest.plist
+
       - name: Publicar o IPA em Releases (link direto)
         uses: softprops/action-gh-release@v2
         with:
@@ -93,7 +172,11 @@ jobs:
             Commit ${{ github.sha }}
             Link fixo para a versão mais nova:
             https://github.com/${{ github.repository }}/releases/latest/download/Estudio.ipa
-          files: Estudio.ipa
+            Estudio-assinado.ipa e manifest.plist: o link assinado (só instala nos iPhones registrados na conta).
+          files: |
+            Estudio.ipa
+            Estudio-assinado.ipa
+            manifest.plist
           make_latest: true
 
       - name: Link do IPA
@@ -102,6 +185,19 @@ jobs:
           echo "Desta build: https://github.com/${{ github.repository }}/releases/download/build-${{ github.run_number }}/Estudio.ipa" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "Sempre a mais nova: https://github.com/${{ github.repository }}/releases/latest/download/Estudio.ipa" >> $GITHUB_STEP_SUMMARY
+          if [ -f Estudio-assinado.ipa ] && [ -f manifest.plist ]; then
+            {
+              echo ""
+              echo "### Link assinado (build ${{ github.run_number }})"
+              echo "No iPhone, no Safari: https://estudio.frx9.com/instalar.html"
+              echo ""
+              echo "Ou cole na barra de endereço do Safari:"
+              echo ""
+              echo "    itms-services://?action=download-manifest&url=https://github.com/${{ github.repository }}/releases/latest/download/manifest.plist"
+              echo ""
+              echo "A assinatura vale até $(cat vence.txt 2>/dev/null || echo '?'); cada build novo renova."
+            } >> $GITHUB_STEP_SUMMARY
+          fi
 
       - uses: actions/upload-artifact@v4
         with:
@@ -118,3 +214,11 @@ jobs:
           name: xcodebuild-log
           path: xcodebuild.log
           if-no-files-found: ignore
+
+      # o IPA da AltStore já saiu; o vermelho aqui é só para você ver que o link assinado não
+      - name: O link assinado falhou
+        if: steps.assinado.outcome == 'failure'
+        run: |
+          echo "### O link assinado falhou" >> $GITHUB_STEP_SUMMARY
+          echo "O IPA da AltStore saiu normalmente. Copie o texto vermelho do passo \"Assinar pela sua conta (link assinado)\"." >> $GITHUB_STEP_SUMMARY
+          exit 1

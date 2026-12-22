@@ -1,5 +1,6 @@
 import Foundation
 import AVFoundation
+import CoreML
 import WhisperKit
 
 /// Transcrição no próprio iPhone (WhisperKit, Core ML no Neural Engine).
@@ -106,6 +107,22 @@ actor TranscritorLocal {
         let jaCarregado = whisper != nil && carregado == id
         _ = try await preparar(id, avisar: avisar)
         if !jaCarregado { whisper = nil; carregado = nil }
+    }
+
+    /// Tira o modelo da memória (o próximo uso carrega de novo em segundos).
+    func soltar() { whisper = nil; carregado = nil }
+
+    /// Só a compilação para o Neural Engine, com o app fora da tela: carrega cada parte com a mesma
+    /// configuração do WhisperKit e solta. A parte que usa a GPU fica para quando o app abrir (é rápida).
+    func compilarNoFundo(_ id: String) async throws {
+        guard let pasta = Self.pastaDoModelo(id), !Self.compilado(id) else { return }
+        for nome in ["TextDecoder.mlmodelc", "AudioEncoder.mlmodelc"] {
+            try Task.checkCancellation()
+            let cfg = MLModelConfiguration()
+            cfg.computeUnits = .cpuAndNeuralEngine
+            _ = try await MLModel.load(contentsOf: pasta.appendingPathComponent(nome), configuration: cfg)
+        }
+        CacheCompilacao.marcar("whisper-" + id)
     }
 
     /// Transcreve um arquivo de áudio ou vídeo. idioma: "pt" ou nil (detectar).
@@ -370,6 +387,50 @@ enum AudioUtil {
         let destino = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".m4a")
         try await export.export(to: destino, as: .m4a)
         return destino
+    }
+
+    /// 16 kHz mono, pelo mesmo caminho da transcrição (os tempos batem com os das palavras).
+    static func amostras(_ arquivo: URL) async throws -> [Float] {
+        let audio = try await extrairAudio(arquivo)
+        defer { if audio != arquivo { try? FileManager.default.removeItem(at: audio) } }
+        return try await Task.detached(priority: .userInitiated) {
+            try AudioProcessor.loadAudioAsFloatArray(fromPath: audio.path)
+        }.value
+    }
+
+    /// Cópia leve do áudio (AAC mono de 16 kHz, uns 20 MB por hora), para ouvir cada trecho depois.
+    static func gravarLeve(_ amostras: [Float], em destino: URL) throws {
+        try FileManager.default.createDirectory(at: destino.deletingLastPathComponent(), withIntermediateDirectories: true)
+        // a Apple não documenta a taxa máxima do AAC em 16 kHz: se recusar 48 kbps, tenta 32 e depois a que ele escolher
+        var falha: Error = ErroApp("Não consegui guardar o áudio.")
+        for taxa in [48000, 32000, nil] as [Int?] {
+            try? FileManager.default.removeItem(at: destino)
+            do {
+                try gravarAAC(amostras, em: destino, taxa: taxa)
+                let lido = try AVAudioFile(forReading: destino)
+                let gravado: Double = Double(lido.length) / lido.fileFormat.sampleRate
+                let esperado: Double = Double(amostras.count) / 16000
+                if abs(gravado - esperado) < 1 { return }
+            } catch { falha = error }
+        }
+        try? FileManager.default.removeItem(at: destino)
+        throw falha
+    }
+
+    private static func gravarAAC(_ amostras: [Float], em destino: URL, taxa: Int?) throws {
+        var ajustes: [String: Any] = [AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: 16000.0, AVNumberOfChannelsKey: 1]
+        if let taxa { ajustes[AVEncoderBitRateKey] = taxa }
+        let arq = try AVAudioFile(forWriting: destino, settings: ajustes, commonFormat: .pcmFormatFloat32, interleaved: false)
+        guard let buf = AVAudioPCMBuffer(pcmFormat: arq.processingFormat, frameCapacity: 160_000),
+              let canal = buf.floatChannelData?[0] else { throw ErroApp("Não consegui guardar o áudio.") }
+        var k = 0
+        while k < amostras.count {
+            let n = min(160_000, amostras.count - k)
+            amostras.withUnsafeBufferPointer { p in canal.update(from: p.baseAddress! + k, count: n) }
+            buf.frameLength = AVAudioFrameCount(n)
+            try arq.write(from: buf)
+            k += n
+        }
     }
 
     static func duracao(_ arquivo: URL) async -> Double? {

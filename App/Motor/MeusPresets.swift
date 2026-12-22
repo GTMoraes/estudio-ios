@@ -51,6 +51,12 @@ final class MeusPresets {
         gravar()
     }
 
+    /// Presets de uma cópia do histórico: entram os que ainda não estão aqui.
+    func juntar(_ d: Data) {
+        let novos = ((try? JSONDecoder().decode([PresetSalvo].self, from: d)) ?? []).filter { n in !lista.contains { $0.id == n.id } }
+        if !novos.isEmpty { lista += novos; gravar() }
+    }
+
     private func gravar() {
         try? FileManager.default.createDirectory(at: Self.arquivo.deletingLastPathComponent(), withIntermediateDirectories: true)
         if let d = try? JSONEncoder().encode(lista) { try? d.write(to: Self.arquivo, options: .atomic) }

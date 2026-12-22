@@ -283,7 +283,9 @@ final class Estudio {
         let fm = FileManager.default
         for pasta in (try? fm.contentsOfDirectory(at: Originais.raiz, includingPropertiesForKeys: nil)) ?? [] {
             guard let id = UUID(uuidString: pasta.lastPathComponent), let item = historico.item(id) else {
-                try? fm.removeItem(at: pasta); continue                 // sobra de um item já apagado
+                // sobra de um item já apagado. Importando uma cópia, o item só entra na lista no fim: espera
+                if !CopiaEmCurso.shared.rodando { try? fm.removeItem(at: pasta) }
+                continue
             }
             if let limite, item.criado >= limite { continue }
             for f in (try? fm.contentsOfDirectory(at: pasta, includingPropertiesForKeys: nil)) ?? []
@@ -566,8 +568,8 @@ final class Estudio {
     }
 
     /// Tela sempre acesa enquanto houver trabalho no iPhone (fora da tela o iOS pausa o app).
-    private func atualizarTela() {
-        UIApplication.shared.isIdleTimerDisabled = processandoLocal || editorNaVez
+    func atualizarTela() {
+        UIApplication.shared.isIdleTimerDisabled = processandoLocal || editorNaVez || Preparacao.shared.ocupado || CopiaEmCurso.shared.rodando
     }
 
     /// Trabalhos que o iOS interrompeu (app fechado): o aviso ao abrir oferece continuar.
@@ -623,11 +625,12 @@ final class Estudio {
     /// Link que falhou: faz o mesmo pedido de novo (o item com erro sai da lista).
     func tentarDeNovo(_ id: UUID) {
         guard tarefas[id] == nil, let p = historico.item(id)?.pedidoLink else { return }
+        let quemFala = historico.item(id)?.quemFala
         historico.remover(id)
         switch p.acao {
         case .video: baixarLink(p.info, modo: "video", padrao: p.padrao)
         case .audio: baixarLink(p.info, modo: "audio", padrao: p.padrao)
-        case .transcrever: transcreverLink(p.info, naNuvem: p.naNuvem, idioma: p.idioma, padrao: p.padrao)
+        case .transcrever: transcreverLink(p.info, naNuvem: p.naNuvem, idioma: p.idioma, padrao: p.padrao, quemFala: quemFala)
         case .post: baixarPost(p.info, padrao: p.padrao)
         }
     }
@@ -658,16 +661,19 @@ final class Estudio {
 
     // --- transcrição
 
+    /// quemFala: identificar os narradores (nil = não; 0 = descobrir quantos; n = número de pessoas).
     func transcrever(_ arquivo: URL, nome: String, naNuvem: Bool, idioma: String,
-                     padrao: String = Renomear.padrao, data: Date = Date()) {
+                     padrao: String = Renomear.padrao, data: Date = Date(), quemFala: Int? = nil) {
         let base = PadraoNome.base(nome, padrao: padrao, data: data)
         let id = novoItem(.transcricao, nome, nuvem: naNuvem, mensagem: naNuvem ? "Enviando para a nuvem" : "Preparando", base: base)
         let inicio = Date()
         if !naNuvem {
-            let r = Retomada(tipo: .transcricao, entradas: [], nome: nome, base: base, data: data, idioma: idioma)
+            var r = Retomada(tipo: .transcricao, entradas: [], nome: nome, base: base, data: data, idioma: idioma)
+            r.quemFala = quemFala
             if prepararTrabalho(id, [arquivo], r) { executarTranscricao(id) }
             return
         }
+        historico.atualizar(id) { $0.quemFala = quemFala }
         rodar(id, segundoPlano: "Transcrição na nuvem") {
             do {
                 let uid = try await self.nuvem.enviar(arquivo, nome: nome) { p in
@@ -676,7 +682,7 @@ final class Estudio {
                 let job = try await self.nuvem.iniciarTranscricao(uploadID: uid, idioma: idioma)
                 self.historico.atualizar(id) { $0.trabalho = job }
                 let r = try await self.nuvem.aguardar(job) { m in Task { @MainActor in self.etapa(id, m) } }
-                try await self.guardarTranscricaoDaNuvem(id, r, base: base, inicio: inicio)
+                try await self.guardarTranscricaoDaNuvem(id, r, base: base, inicio: inicio, arquivo: arquivo)
             }
             try? FileManager.default.removeItem(at: arquivo)
         }
@@ -694,16 +700,17 @@ final class Estudio {
                 arquivo, modelo: self.modeloLocal, idioma: idioma == "auto" ? nil : idioma
             ) { msg, p in Task { @MainActor in self.etapa(id, msg, p) } }
             let dur = await AudioUtil.duracao(arquivo)
-            try self.guardarTranscricao(id, segs, base: base, inicio: inicio, duracao: dur)
+            try await self.guardarTranscricao(id, segs, de: arquivo, base: base, inicio: inicio, duracao: dur, pessoas: r.quemFala)
         }
     }
 
     // --- legenda (editor): transcreve guardando o tempo de cada palavra; o vídeo fica guardado
 
-    func legendar(_ arquivo: URL, nome: String, idioma: String, preset: String, data: Date = Date()) {
+    func legendar(_ arquivo: URL, nome: String, idioma: String, preset: String, data: Date = Date(), quemFala: Int? = nil) {
         let id = novoItem(.legenda, nome, nuvem: false, mensagem: "Preparando", base: Self.base(nome))
         var r = Retomada(tipo: .legenda, entradas: [], nome: nome, base: Self.base(nome), data: data, idioma: idioma)
         r.falhas = [preset]                      // estilo pronto escolhido na entrada
+        r.quemFala = quemFala
         r.procedencias = [procedencias[arquivo.path]]
         if prepararTrabalho(id, [arquivo], r) { executarLegenda(id) }
     }
@@ -722,6 +729,26 @@ final class Estudio {
             var projeto = ProjetoLegenda.criar(segs)
             if projeto.palavras.isEmpty { throw ErroApp("Não encontrei fala nesse vídeo.") }
             if let p = PresetLegenda.achar(r.falhas?.first) { projeto.aplicar(p) }
+            var nota: String?
+            if let pessoas = r.quemFala {
+                let avisar: @Sendable (String, Double?) -> Void = { msg, p in Task { @MainActor in self.etapa(id, msg, p) } }
+                let transcrito = projeto
+                do {
+                    let achado = try await self.refazendoAoVoltar(avisar) {
+                        let amostras = try await AudioUtil.amostras(arquivo)
+                        return try await QuemFala.identificar(transcrito, amostras, pessoas: pessoas, avisar: avisar)
+                    }
+                    projeto = achado.projeto
+                    projeto.reagrupar()                  // ninguém mexeu nos blocos ainda: refaz já com as trocas de pessoa
+                    if projeto.variosFalantes { projeto.corPorFalante = true } else { nota = Self.soUmaPessoa }
+                    achado.vozes.gravar(Originais.arquivo(id, Originais.nomeVozes))
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    nota = Self.semNarradores(error)
+                }
+            }
+            self.historico.atualizar(id, salvarAgora: false) { $0.nota = nota }
             Originais.gravarProjeto(id, projeto)
             let dur = await AudioUtil.duracao(arquivo)
             guard let item = self.historico.item(id) else { return }
@@ -729,12 +756,19 @@ final class Estudio {
             let nomes = try self.gravarArquivosDaLegenda(item, projeto, base: base)
             self.concluir(id, arquivos: nomes, resumo: String(projeto.textoCorrido.prefix(400)), inicio: inicio, duracao: dur)
             // terminou e não há outra folha aberta: já entra no editor
-            if self.entrada == nil { self.abaSelecionada = 1; self.abrirLegenda = id }
+            if self.podeAbrir(id) { self.abaSelecionada = 1; self.abrirLegenda = id }
         }
     }
 
     /// Legenda que acabou de ficar pronta: Resultados abre o item e o editor.
     var abrirLegenda: UUID?
+
+    /// O item aberto em Resultados e os editores em tela cheia sobre ele: o que termina não tira você dali.
+    @ObservationIgnored var itemAberto: UUID?
+    @ObservationIgnored var editoresAbertos = 0
+    private func podeAbrir(_ id: UUID) -> Bool {
+        entrada == nil && editoresAbertos == 0 && (itemAberto == nil || itemAberto == id)
+    }
 
     private func gravarArquivosDaLegenda(_ item: Item, _ p: ProjetoLegenda, base: String) throws -> [String] {
         let nomes = ["\(base).srt", "\(base).txt"]
@@ -756,7 +790,10 @@ final class Estudio {
         let base = item.baseSaida ?? Self.base(item.titulo)
         if let nomes = try? gravarArquivosDaLegenda(item, p, base: base) {
             let outros = item.arquivos.filter { !nomes.contains($0) }
-            historico.atualizar(id) { $0.arquivos = nomes + outros; $0.resumo = String(p.textoCorrido.prefix(400)) }
+            historico.atualizar(id) {
+                $0.arquivos = nomes + outros; $0.resumo = String(p.textoCorrido.prefix(400))
+                if p.variosFalantes { $0.nota = nil }
+            }
         }
     }
 
@@ -842,21 +879,153 @@ final class Estudio {
         }
     }
 
-    private func guardarTranscricao(_ id: UUID, _ segs: [Segmento], base: String, inicio: Date, duracao: Double?) throws {
+    /// Transcrição feita no iPhone: o .txt, o .srt e o que permite identificar ou corrigir quem fala depois.
+    private func guardarTranscricao(_ id: UUID, _ segs: [Segmento], de arquivo: URL, base: String, inicio: Date,
+                                    duracao: Double?, pessoas: Int?) async throws {
         guard let item = historico.item(id) else { return }
-        let r = Legenda.resultado(segs)
+        let g = try await gravarTranscricao(item, 0, segs, de: arquivo, nome: item.titulo, base: base, pessoas: pessoas) { msg, p in
+            Task { @MainActor in self.etapa(id, msg, p) }
+        }
+        historico.atualizar(id, salvarAgora: false) { $0.nota = g.nota }
+        concluir(id, arquivos: g.nomes, resumo: String(g.texto.prefix(400)), inicio: inicio, duracao: duracao)
+        if g.varias { mostrarFalas(id) }
+    }
+
+    /// Grava o .txt e o .srt de um arquivo (o `n` do lote). Com mais de uma pessoa, eles já dizem quem fala.
+    private func gravarTranscricao(_ item: Item, _ n: Int, _ segs: [Segmento], de arquivo: URL, nome: String, base: String, pessoas: Int?,
+                                   avisar: @escaping @Sendable (String, Double?) -> Void) async throws
+        -> (nomes: [String], texto: String, nota: String?, varias: Bool) {
+        var r = Legenda.resultado(segs)
+        var nota: String?
+        var varias = false
+        if r.srt != nil {
+            let f = try await guardarFalas(item.id, n, segs, de: arquivo, nome: nome, base: base, pessoas: pessoas, avisar: avisar)
+            nota = f.nota
+            if let p = f.projeto, p.variosFalantes {
+                let a = p.arquivosDaTranscricao
+                r = (a.texto, a.srt); varias = true
+            }
+        }
+        try FileManager.default.createDirectory(at: item.pasta, withIntermediateDirectories: true)
         var nomes = ["\(base).txt"]
         try r.texto.write(to: item.url(nomes[0]), atomically: true, encoding: .utf8)
         if let srt = r.srt {
             nomes.append("\(base).srt")
             try srt.write(to: item.url(nomes[1]), atomically: true, encoding: .utf8)
         }
-        concluir(id, arquivos: nomes, resumo: String(r.texto.prefix(400)), inicio: inicio, duracao: duracao)
+        return (nomes, r.texto, nota, varias)
     }
 
-    private func guardarTranscricaoDaNuvem(_ id: UUID, _ r: [String: Any], base: String, inicio: Date) async throws {
+    /// Guarda as palavras com os tempos e uma cópia leve do áudio e, com `pessoas`, já identifica quem fala. Um
+    /// problema aqui não derruba a transcrição: ele volta como nota.
+    private func guardarFalas(_ id: UUID, _ n: Int, _ segs: [Segmento], de arquivo: URL, nome: String, base: String,
+                              pessoas: Int?, porFrase: Bool = false,
+                              avisar: @escaping @Sendable (String, Double?) -> Void) async throws -> (projeto: ProjetoLegenda?, nota: String?) {
+        let transcrito = ProjetoLegenda.criar(segs)
+        guard !transcrito.palavras.isEmpty else { return (nil, nil) }
+        var projeto = transcrito
+        var nota: String?
+        do {
+            let achado = try await refazendoAoVoltar(avisar) { () async throws -> (projeto: ProjetoLegenda, vozes: Vozes)? in
+                avisar("Guardando o áudio", nil)
+                let amostras = try await AudioUtil.amostras(arquivo)
+                let copia = Falas.audio(id, n)
+                do { try await Task.detached(priority: .userInitiated) { try AudioUtil.gravarLeve(amostras, em: copia) }.value }
+                catch { Diagnostico.log("cópia leve do áudio falhou: \(error.localizedDescription)") }
+                try Task.checkCancellation()
+                guard let pessoas else { return nil }
+                return try await QuemFala.identificar(transcrito, amostras, pessoas: pessoas, porFrase: porFrase, avisar: avisar)
+            }
+            if let achado {
+                projeto = achado.projeto
+                projeto.modoNome = .sempre
+                achado.vozes.gravar(Falas.vozes(id, n))
+                if !projeto.variosFalantes { nota = Self.soUmaPessoa }
+            }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            if pessoas != nil { nota = Self.semNarradores(error) }
+        }
+        Falas.gravar(id, n, FalasGuardadas(nome: nome, base: base, projeto: projeto, porFrase: porFrase ? true : nil))
+        return (projeto, nota)
+    }
+
+    /// Separar as vozes: se falhou porque o app saiu da tela no meio, espera voltar e refaz só isto (a transcrição já
+    /// está pronta). Cancelar sempre sai como CancellationError.
+    private func refazendoAoVoltar<T>(_ avisar: @MainActor (String, Double?) -> Void,
+                                      _ corpo: @MainActor () async throws -> T) async throws -> T {
+        var tentativas = 0
+        while true {
+            let geracao = EstadoApp.shared.geracao
+            do { return try await corpo() } catch {
+                if error is CancellationError || Task.isCancelled { throw CancellationError() }
+                let saiu = !EstadoApp.shared.ativo || EstadoApp.shared.geracao != geracao
+                guard saiu, tentativas < 5 else { throw error }
+                tentativas += 1
+                avisar("Pausado: volte ao Estúdio para continuar", nil)
+                await EstadoApp.shared.aguardarAtivo()
+            }
+        }
+    }
+
+    private static let soUmaPessoa = "Só encontrei uma pessoa falando. Se há mais, abra e identifique de novo com o número de pessoas."
+    private static func semNarradores(_ erro: Error) -> String {
+        "A transcrição saiu, mas não identifiquei quem fala: \((erro as? LocalizedError)?.errorDescription ?? erro.localizedDescription)"
+    }
+
+    /// Transcrição que acabou de separar as vozes: Resultados abre o item e a tela para dar os nomes.
+    var abrirFalas: UUID?
+    private func mostrarFalas(_ id: UUID) {
+        guard podeAbrir(id), EstadoApp.shared.ativo else { return }
+        abaSelecionada = 1
+        abrirFalas = id
+    }
+
+    /// Correções feitas na tela "Quem fala": guarda e refaz o .txt e o .srt.
+    func salvarFalas(_ id: UUID, _ n: Int, _ f: FalasGuardadas) {
+        Falas.gravar(id, n, f)
+        guard let item = historico.item(id), item.estado == .pronto else { return }
+        let a = f.projeto.arquivosDaTranscricao
+        let nomes = [f.base + ".txt", f.base + ".srt"]
+        try? a.texto.write(to: item.url(nomes[0]), atomically: true, encoding: .utf8)
+        try? a.srt.write(to: item.url(nomes[1]), atomically: true, encoding: .utf8)
+        historico.atualizar(id) {
+            for x in nomes where !$0.arquivos.contains(x) { $0.arquivos.append(x) }
+            if Falas.numeros(id).count == 1 {
+                $0.resumo = String(a.texto.prefix(400))
+                if f.projeto.variosFalantes { $0.nota = nil }        // já identificou: o aviso não vale mais
+            }
+        }
+        falasSalvas += 1
+    }
+
+    /// Sobe a cada correção gravada: o item aberto relê o texto e os nomes.
+    private(set) var falasSalvas = 0
+
+    /// Identifica (ou refaz) quem fala num item já pronto, sem transcrever de novo. Entra na fila dos trabalhos pesados.
+    func identificarFalantes(_ p: ProjetoLegenda, em arquivo: URL, pessoas: Int, porFrase: Bool = false,
+                             avisar: @escaping @MainActor (String, Double?) -> Void) async throws -> (projeto: ProjetoLegenda, vozes: Vozes) {
+        let dono = UUID()
+        defer { liberarVezDoEditor(dono) }
+        try await aguardarVezDoEditor(dono) { pos in
+            avisar(pos <= 1 ? "Na fila: começa quando o trabalho atual terminar"
+                            : "Na fila (\(pos)º): começa quando os anteriores terminarem", nil)
+        }
+        return try await refazendoAoVoltar(avisar) {
+            avisar("Lendo o áudio", nil)
+            let amostras = try await AudioUtil.amostras(arquivo)
+            try Task.checkCancellation()
+            return try await QuemFala.identificar(p, amostras, pessoas: pessoas, porFrase: porFrase) { msg, f in
+                Task { @MainActor in avisar(msg, f) }
+            }
+        }
+    }
+
+    /// arquivo: o áudio que foi enviado, se ainda estiver no iPhone (para separar as vozes).
+    private func guardarTranscricaoDaNuvem(_ id: UUID, _ r: [String: Any], base: String, inicio: Date, arquivo: URL? = nil) async throws {
         guard let item = historico.item(id) else { return }
-        let texto = r["text"] as? String ?? ""
+        var texto = r["text"] as? String ?? ""
         var nomes = ["\(base).txt"]
         try texto.write(to: item.url(nomes[0]), atomically: true, encoding: .utf8)
         if let tid = r["id"] as? Int, (r["has_srt"] as? Bool) == true {
@@ -866,7 +1035,46 @@ final class Estudio {
             if u != final, !FileManager.default.fileExists(atPath: final.path) { try? FileManager.default.moveItem(at: u, to: final) }
             nomes.append(FileManager.default.fileExists(atPath: final.path) ? final.lastPathComponent : u.lastPathComponent)
         }
+        var varias = false
+        if let pessoas = item.quemFala {
+            // a nuvem transcreve; as vozes são separadas aqui, com o áudio e o .srt que ela devolveu
+            var nota: String?
+            do {
+                guard nomes.count > 1 else { throw ErroApp("a nuvem não mandou os tempos (.srt).") }
+                let segs = Legenda.lerSrt(try String(contentsOf: item.url(nomes[1]), encoding: .utf8))
+                let audio = try await audioDaNuvem(id, r, base: base, arquivo: arquivo)
+                defer { if audio != arquivo { try? FileManager.default.removeItem(at: audio) } }
+                try await aguardarVez(id)
+                let f = try await guardarFalas(id, 0, segs, de: audio, nome: item.titulo, base: base, pessoas: pessoas, porFrase: true) { msg, p in
+                    Task { @MainActor in self.etapa(id, msg, p) }
+                }
+                nota = f.nota
+                if let p = f.projeto, p.variosFalantes {
+                    let a = p.arquivosDaTranscricao
+                    try a.texto.write(to: item.url(nomes[0]), atomically: true, encoding: .utf8)
+                    try a.srt.write(to: item.url(nomes[1]), atomically: true, encoding: .utf8)
+                    texto = a.texto; varias = true
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                if Task.isCancelled { throw CancellationError() }
+                nota = Self.semNarradores(error)
+            }
+            historico.atualizar(id, salvarAgora: false) { $0.nota = nota }
+        }
         concluir(id, arquivos: nomes, resumo: String(texto.prefix(400)), inicio: inicio, duracao: r["audio_secs"] as? Double)
+        if varias { mostrarFalas(id) }
+    }
+
+    /// O áudio de uma transcrição da nuvem: o que foi enviado daqui ou, se ele já saiu (ou veio de um link), o de lá.
+    private func audioDaNuvem(_ id: UUID, _ r: [String: Any], base: String, arquivo: URL?) async throws -> URL {
+        if let arquivo, FileManager.default.fileExists(atPath: arquivo.path) { return arquivo }
+        guard let tid = r["id"] as? Int else { throw ErroApp("o áudio não está mais aqui nem na nuvem.") }
+        etapa(id, "Baixando o áudio")
+        return try await nuvem.baixar("api/transcripts/\(tid)/audio", para: Self.pastaRecebidos, nomePadrao: base + ".m4a") { p in
+            Task { @MainActor in self.etapa(id, "Baixando o áudio", p) }
+        }
     }
 
     // --- tratar voz (no iPhone ou na nuvem)
@@ -1190,7 +1398,7 @@ final class Estudio {
         var data: Date
     }
 
-    func transcreverLote(_ midias: [MidiaParaTranscrever], idioma: String, padrao: String) {
+    func transcreverLote(_ midias: [MidiaParaTranscrever], idioma: String, padrao: String, quemFala: Int? = nil) {
         guard !midias.isEmpty else { return }
         let id = novoItem(.transcricao, "\(midias.count) transcrições", nuvem: false, mensagem: "Preparando")
         var bases: [String] = []
@@ -1210,6 +1418,7 @@ final class Estudio {
         r.bases = bases
         r.nomes = midias.map { $0.nome }
         r.datas = midias.map { $0.data }
+        r.quemFala = quemFala
         if prepararTrabalho(id, midias.map { $0.url }, r) { executarLoteTranscricao(id) }
     }
 
@@ -1240,21 +1449,24 @@ final class Estudio {
                     let geracao = EstadoApp.shared.geracao
                     do {
                         self.etapa(id, titulo, Double(k) / Double(total))
-                        let segs = try await TranscritorLocal.shared.transcrever(
-                            u, modelo: self.modeloLocal, idioma: idioma == "auto" ? nil : idioma
-                        ) { msg, p in
+                        let avisar: @Sendable (String, Double?) -> Void = { msg, p in
                             Task { @MainActor in
                                 let fracao = p.map { (Double(k) + $0) / Double(total) }
                                 self.etapa(id, "\(titulo): \(msg)", fracao ?? Double(k) / Double(total))
                             }
                         }
-                        let res = Legenda.resultado(segs)
-                        let txt = "\(base).txt"
-                        try res.texto.write(to: item.url(txt), atomically: true, encoding: .utf8)
-                        if let srt = res.srt {
-                            try srt.write(to: item.url("\(base).srt"), atomically: true, encoding: .utf8)
+                        let segs = try await TranscritorLocal.shared.transcrever(
+                            u, modelo: self.modeloLocal, idioma: idioma == "auto" ? nil : idioma, avisar: avisar)
+                        // no lote não para para dar nomes: sai "Pessoa 1", "Pessoa 2", e você nomeia depois
+                        let g = try await self.gravarTranscricao(item, k, segs, de: u, nome: nomeOriginal, base: base,
+                                                                 pessoas: r.quemFala, avisar: avisar)
+                        self.historico.atualizar(id) {
+                            $0.retomada?.saidas?[k] = g.nomes[0]
+                            // num lote é normal haver arquivos com uma pessoa só: só avisa o que falhou
+                            if let nota = g.nota, nota != Self.soUmaPessoa {
+                                $0.nota = [$0.nota, "\(nomeOriginal): \(nota)"].compactMap { $0 }.joined(separator: "\n")
+                            }
                         }
-                        self.historico.atualizar(id) { $0.retomada?.saidas?[k] = txt }
                         break
                     } catch is CancellationError {
                         throw CancellationError()
@@ -1677,11 +1889,12 @@ final class Estudio {
         }
     }
 
-    func transcreverLink(_ info: InfoLink, naNuvem: Bool, idioma: String, padrao: String = Renomear.padrao) {
+    func transcreverLink(_ info: InfoLink, naNuvem: Bool, idioma: String, padrao: String = Renomear.padrao, quemFala: Int? = nil) {
         let base = PadraoNome.base(info.titulo, padrao: padrao, data: Date())
         let id = novoItem(.transcricao, info.titulo, nuvem: naNuvem, mensagem: "Pedindo à nuvem", base: base)
         historico.atualizar(id) {
             $0.pedidoLink = PedidoLink(info: info, acao: .transcrever, naNuvem: naNuvem, idioma: idioma, padrao: padrao)
+            $0.quemFala = quemFala
         }
         let inicio = Date()
         rodar(id, segundoPlano: naNuvem ? "Transcrição na nuvem" : nil, recomecar: !naNuvem) {
@@ -1704,7 +1917,7 @@ final class Estudio {
                 let segs = try await TranscritorLocal.shared.transcrever(
                     audio, modelo: self.modeloLocal, idioma: idioma == "auto" ? nil : idioma
                 ) { msg, p in Task { @MainActor in self.etapa(id, msg, p) } }
-                try self.guardarTranscricao(id, segs, base: base, inicio: inicio, duracao: info.duracao)
+                try await self.guardarTranscricao(id, segs, de: audio, base: base, inicio: inicio, duracao: info.duracao, pessoas: quemFala)
             }
         }
     }
