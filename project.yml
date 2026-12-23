@@ -28,6 +28,10 @@ targets:
     sources:
       - App
       - Compartilhado
+      # o modelo do timbre da voz, compilado pelos workflows a partir de Modelos/ImpressaoDaVoz.mlpackage
+      - path: vendor-modelos/ImpressaoDaVoz.mlmodelc
+        type: folder
+        buildPhase: resources
     dependencies:
       - target: Compartilhar
       - package: Argmax

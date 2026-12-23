@@ -60,7 +60,7 @@ final class Preparacao {
     func detalhe(_ p: Parte) -> String {
         switch p {
         case .transcricao: return "Baixa ~630 MB e compila para o Neural Engine (3 a 4 min)"
-        case .falantes: return "Baixa 11 MB e compila para o Neural Engine"
+        case .falantes: return "Baixa 113 MB e compila para o Neural Engine"
         case .vozProcessador: return "Baixa 290 MB"
         case .vozGPU: return "Baixa 290 MB, monta e prepara na GPU (1 a 2 min)"
         case .corte: return "Baixa 1,2 GB e prepara na GPU (o que foi dito, palavra por palavra)"
@@ -82,7 +82,10 @@ final class Preparacao {
             if TranscritorLocal.pastaDoModelo(modeloTranscricao) == nil { return .falta("Não baixado") }
             return TranscritorLocal.compilado(modeloTranscricao) ? .pronto : .falta("Baixado; falta compilar")
         case .falantes:
-            if !ModelosFalantes.prontos { return .falta("Não baixado") }
+            if !ModelosFalantes.todosProntos {
+                return .falta(ModelosFalantes.prontos ? "Falta baixar o modelo novo"
+                              : ModeloNemotron.pronto ? "Falta baixar o modelo anterior" : "Não baixado")
+            }
             return CacheCompilacao.feito("falantes") ? .pronto : .falta("Baixado; falta compilar")
         case .vozProcessador:
             return ModelosVoz.prontos ? .pronto : .falta("Não baixado")
@@ -196,7 +199,7 @@ final class Preparacao {
         [Parte.transcricao, .falantes, .vozGPU, .corte].filter { p in
             switch p {
             case .transcricao: return TranscritorLocal.pastaDoModelo(modeloTranscricao) != nil && !pronto(p)
-            case .falantes: return ModelosFalantes.prontos && !pronto(p)
+            case .falantes: return ModelosFalantes.todosProntos && !pronto(p)
             case .vozGPU: return ModelosCoreML.prontos && !pronto(p)
             case .corte: return ModeloCrisper.pronto && !pronto(p)
             default: return false
@@ -268,7 +271,7 @@ final class Preparacao {
         case .transcricao:
             try await TranscritorLocal.shared.prepararDeAntemao(modeloTranscricao, avisar: avisar)
         case .falantes:
-            try await ModelosFalantes.baixar { f in avisar("Baixando", f) }
+            try await ModelosFalantes.baixarTodos { f in avisar("Baixando", f) }
             avisar("Compilando para o Neural Engine", nil)
             try await IdentificadorFalantes.shared.aquecer()
         case .vozProcessador:

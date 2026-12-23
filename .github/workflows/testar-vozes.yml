@@ -1,0 +1,92 @@
+name: Testar o separador de vozes
+
+# Roda o separador do app num Mac, com os modelos de verdade, em três conversas com gabarito (testes/vozes). O resultado sai na
+# página da execução, em "Annotations". Não segura o IPA: serve para saber se o modelo novo funciona antes de instalar.
+on:
+  push:
+    paths:
+      - App/Motor/Nemotron.swift
+      - App/Motor/ImpressaoVoz.swift
+      - App/Motor/Conferencia.swift
+      - App/Motor/IdentificadorFalantes.swift
+      - App/Motor/Falantes.swift
+      - App/Motor/Legenda.swift
+      - App/Motor/LegendaProjeto.swift
+      - Modelos/**
+      - testes/vozes/**
+      - .github/workflows/testar-vozes.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  vozes:
+    runs-on: macos-26
+    timeout-minutes: 30
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Escolher o Xcode mais novo
+        run: |
+          XC=$(ls -d /Applications/Xcode_*.app | grep -vi beta | sort -V | tail -1)
+          sudo xcode-select -s "$XC"
+          swiftc --version
+
+      - name: Baixar o modelo novo (a mesma versão que o app baixa)
+        run: |
+          exec > >(tee -a "$RUNNER_TEMP/log.txt") 2>&1
+          APP=App/Motor/IdentificadorFalantes.swift
+          V=$(sed -n 's/.*versao = "\([0-9a-f]\{40\}\)".*/\1/p' $APP)
+          [ -n "$V" ] || { echo "erro: não achei a versão do modelo no app"; exit 1; }
+          M=split/Nemotron3Diarizer_c128_split_w8a8.mlmodelc
+          for f in $M/coremldata.bin $M/analytics/coremldata.bin $M/model.mil $M/weights/weight.bin learnable_sil_emb.bin pre_encode_proj_t.bin; do
+            mkdir -p "modelos/$(dirname "$f")"
+            curl -fsSL --retry 4 -o "modelos/$f" "https://huggingface.co/FluidInference/nemotron-3-diarization-coreml/resolve/$V/$f"
+            n=$(stat -f %z "modelos/$f"); echo "$n $f"
+          done
+          # os tamanhos que o app confere antes de usar
+          python3 - <<'PY'
+          import os, re
+          app = open("App/Motor/IdentificadorFalantes.swift", encoding="utf-8").read()
+          app = app[app.index("arquivos: [(nome"):]
+          for nome, bytes_ in re.findall(r'"/?([\w./]+)", ([\d_]+)\)', app[:app.index("]\n")]):
+              achados = [os.path.join(p, f) for p, _, fs in os.walk("modelos") for f in fs if os.path.join(p, f).endswith("/" + nome)]
+              tamanhos = [os.path.getsize(a) for a in achados if "analytics" not in a]
+              if tamanhos != [int(bytes_)]:
+                  print(f"::error title=Vozes: tamanho::{nome}: o app espera {bytes_}, veio {tamanhos}")
+          PY
+
+      - name: Compilar o modelo do timbre e o teste
+        run: |
+          exec > >(tee -a "$RUNNER_TEMP/log.txt") 2>&1
+          mkdir -p timbre
+          xcrun coremlcompiler compile Modelos/ImpressaoDaVoz.mlpackage timbre
+          bash testes/vozes/montar.sh montado
+
+      - name: Rodar
+        run: |
+          exec > >(tee -a "$RUNNER_TEMP/log.txt") 2>&1
+          for f in testes/vozes/*.flac; do
+            n=$(basename "$f" .flac)
+            afconvert -f WAVE -d LEI16@16000 -c 1 "$f" "montado/$n.wav"
+            cp "testes/vozes/$n.json" montado/
+          done
+          FIM=0
+          ./montado/teste modelos timbre/ImpressaoDaVoz.mlmodelc montado/*.wav || FIM=$?
+          # caiu em vez de avisar: a versão sem otimização diz onde
+          if [ $FIM -gt 1 ]; then ./montado/teste-lento modelos timbre/ImpressaoDaVoz.mlmodelc montado/*.wav || true; fi
+          exit $FIM
+
+      # o log só abre para quem está logado; as anotações desta página, para qualquer um
+      - name: Escrever o erro nesta página
+        if: failure()
+        run: |
+          python3 - <<'PY'
+          import os, re
+          linhas = open(os.environ["RUNNER_TEMP"] + "/log.txt", encoding="utf-8", errors="replace").read().split("\n")
+          erros = [l for l in linhas if re.search(r"error:|erro:|Fatal|curl:|[Ee]xception", l) and not l.startswith("::")][:12]
+          texto = "\n".join(erros + ["---"] + linhas[-15:])[:3500].replace("%", "%25").replace("\r", "").replace("\n", "%0A")
+          print("::error title=Vozes: o teste parou::" + texto)
+          PY

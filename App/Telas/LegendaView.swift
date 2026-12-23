@@ -357,10 +357,10 @@ struct EditorLegenda: View {
     }
 
     /// Separa as vozes do vídeo, sem transcrever de novo.
-    private func identificar(_ p: ProjetoLegenda, _ pessoas: Int,
+    private func identificar(_ p: ProjetoLegenda, _ pessoas: Int, _ separador: SeparadorVozes,
                              _ avisar: @escaping Identificacao.Avisar) async throws -> (projeto: ProjetoLegenda, vozes: Vozes) {
         player.pause()
-        return try await estudio.identificarFalantes(p, em: try await estudio.videoDaLegenda(id), pessoas: pessoas, avisar: avisar)
+        return try await estudio.identificarFalantes(p, em: try await estudio.videoDaLegenda(id), pessoas: pessoas, com: separador, avisar: avisar)
     }
 
     private var abaBlocos: some View {

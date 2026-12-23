@@ -2,10 +2,10 @@ name: Gerar IPA
 
 # A cada push saem dois IPAs:
 #  - Estudio.ipa, sem assinatura, no Release público: a AltStore assina e instala;
-#  - o do link assinado, assinado pela conta paga para os iPhones registrados nela. É o mesmo identificador e a mesma
-#    equipe do app do TestFlight, então instala por cima e mantém os dados. Leva dentro o UDID do iPhone, por isso NUNCA
-#    vai para o Release nem para os artefatos: vai para o MinIO do GT-SRV, num endereço secreto (scripts/atualizacao.py).
-#    O Bark avisa quando fica pronto e o próprio app se atualiza (App/Motor/Atualizacao.swift).
+#  - o do link assinado, assinado pela conta paga para os iPhones registrados nela. Instala por cima dele mesmo e mantém os
+#    dados; por cima do app do TestFlight, não. Leva dentro o UDID do iPhone, por isso NUNCA vai para o Release nem para
+#    os artefatos: vai para o MinIO do GT-SRV, num endereço secreto (scripts/atualizacao.py). O Bark avisa quando fica
+#    pronto e o próprio app se atualiza (App/Motor/Atualizacao.swift).
 # O link assinado usa os secrets ASC_KEY_ID, ASC_ISSUER_ID, ASC_KEY_P8, APPLE_TEAM_ID, DIST_P12, DIST_P12_SENHA e
 # APPS_ENVIO. Sem eles, ou se a assinatura falhar, o IPA da AltStore sai do mesmo jeito.
 on:
@@ -69,6 +69,12 @@ jobs:
           key: onnxruntime-${{ hashFiles('scripts/baixar-onnxruntime.sh') }}
       - name: Baixar o ONNX Runtime
         run: bash scripts/baixar-onnxruntime.sh
+
+      - name: Compilar o modelo do timbre da voz
+        run: |
+          mkdir -p vendor-modelos
+          xcrun coremlcompiler compile Modelos/ImpressaoDaVoz.mlpackage vendor-modelos
+          [ -f vendor-modelos/ImpressaoDaVoz.mlmodelc/coremldata.bin ] || { echo "::error::faltou o ImpressaoDaVoz.mlmodelc"; exit 1; }
 
       - name: Gerar o projeto (XcodeGen)
         run: |

@@ -281,6 +281,7 @@ Se um modelo fechar o app duas vezes ao carregar, para de tentar sozinho até vo
   `/api/contas…`; as antigas `/api/instagram|reddit/…` continuam, agora para a conta de quem pede.
   Ajustes: todos os modelos (transcrição, tratar voz, CrisperWhisper, alinhador, Chatterbox) baixam, preparam e
   apagam em "Deixar o app pronto"; os cartões de cada função ficam só com as configurações. Sobre mostra a build.
+- Entrega "vozes" (dez/2026, build nova da 0.22.2): separador de vozes novo e conferência frase por frase. Ver "Quem fala".
 - Entrega "atualizacao" (dez/2026, build nova da 0.22.2): o app avisa que há versão nova e se atualiza, e o IPA
   assinado sai do GitHub e vai para o GT-SRV. Ver "Como instalar › Link assinado e atualização pelo app".
 - Entrega "narradores" (dez/2026, build nova da 0.22.2): ver "Quem fala", "Cópia do histórico", "Deixar o app pronto"
@@ -404,13 +405,29 @@ Se um modelo fechar o app duas vezes ao carregar, para de tentar sozinho até vo
 
 - Opção "Identificar quem fala" (Não, Automático ou o número de pessoas) em Transcrever, Legendar, link e lote. Dizer
   o número costuma acertar mais.
-- `App/Motor/IdentificadorFalantes.swift`: SpeakerKit (pyannote em Core ML, da Argmax, no mesmo pacote do WhisperKit).
-  Modelos do Hugging Face `argmaxinc/speakerkit-coreml` (11 MB) em `Application Support/ModelosFalantes`. Limite de 3 h;
-  acima de 30 min o modelo de transcrição sai da memória antes.
-- `App/Motor/Falantes.swift` (só contas, sem tela): `AtribuirFalantes` dá uma pessoa a cada palavra (Viterbi: contrariar
-  o identificador custa, trocar de pessoa no meio da frase também); `Vozes` guarda a impressão da voz de cada fala (256
-  números) para `reverPelasCorrecoes`: o que você corrige à mão vira a referência e o resto é revisto na hora, sem reler
-  o áudio. `duvida` marca as falas em que a voz ficou quase tão perto de outra pessoa ("Próxima dúvida").
+- São dois passos, os dois no iPhone (`QuemFala.identificar`, em `App/Motor/IdentificadorFalantes.swift`):
+  1. **Separar as vozes** (`App/Motor/Nemotron.swift`): Nemotron 3 Diarization, da NVIDIA (set/2026), até 8 pessoas, uma nota
+     por pessoa a cada 10 ms. A versão Core ML é da FluidInference: 102 MB do Hugging Face, versão fixa, em `Application
+     Support/ModelosFalantes`. Se o Neural Engine recusar, vai pelo processador (a mesma conta, mais devagar). O separador
+     anterior (SpeakerKit/pyannote, da Argmax, 11 MB) continua no app: dá para escolher em "Identificar de novo" › Modelo e
+     comparar os dois na mesma gravação. Ao transcrever, ele entra se o novo falhar ou com mais de 8 pessoas, e o item avisa;
+     em "Identificar de novo" o app avisa que o novo falhou e não troca sozinho. Embaixo do botão a tela diz com qual foi feito.
+     Se um modelo derrubar o app no meio, o "Continuar" segue sem ele, uma vez (`QuedaNasVozes`).
+  2. **Conferir frase por frase** (`App/Motor/Conferencia.swift`): a fala é cortada em peças (frases, pausas, onde o separador
+     ouviu outra pessoa, a cada 2 s na frase comprida) e o timbre de cada uma é tirado sozinho, sem o áudio dos vizinhos
+     (`App/Motor/ImpressaoVoz.swift`, modelo CAM++ dentro do app, ver `Modelos/LEIA-ME.md`). A pessoa de cada peça sai da
+     soma de três pistas: o timbre, o que o separador ouviu e onde a troca cai (fácil depois de um ponto, difícil no meio da
+     frase; um "- " no texto puxa a troca). Se o separador se perde, um agrupamento só pelo timbre serve de segundo começo.
+- Medido em dez/2026 com uma ligação real de 32 min corrigida à mão (572 frases), partindo do separador anterior: 36 frases
+  com a pessoa errada antes, 7 com a conferência. O separador novo não foi medido nela. A altura da voz foi testada e ficou
+  de fora: no fim das frases a voz mais aguda descia até a faixa da outra e os erros aumentavam.
+- `duvida` marca as frases em que a pessoa escolhida ganhou por pouco ("Próxima dúvida").
+- O timbre de cada peça fica guardado (`Vozes`): "Rever o resto pelas minhas correções" usa o que você corrigiu como
+  referência e confere o resto na hora, sem reler o áudio. Refazer a identificação também mantém o que foi corrigido à mão.
+- Gravação com uma pessoa em cada canal (comum em sistema de telefonia) dispensa o separador: quem fala sai da força de cada
+  lado (`CanaisSeparados`). Fica guardado, porque a cópia do áudio é mono.
+- Limite de 3 h; acima de 30 min o modelo de transcrição sai da memória antes.
+- `testes/vozes` roda isso num Mac do GitHub, com os modelos de verdade, quando algum desses arquivos muda.
 - Legenda: aba "Vozes" (ouvir, dar nome, juntar, cor por pessoa, "Fulano:" na frente) e "Quem fala" em cada bloco (só
   ele ou até a próxima troca). Um bloco nunca mistura duas pessoas. Legenda já pronta também pode ser identificada, sem
   transcrever de novo, se o vídeo ainda existir.
@@ -455,8 +472,8 @@ Na voz, os sufixos (`-mix-tratado`, `-voz-tratada`, `-trilha-separada`) continua
    `git push` do clone em `estudio-ios\repo`.
 2. A aba **Actions** roda o "Gerar IPA" a cada envio (~10–15 min; a 1ª vez baixa o WhisperKit e compila o LAME e o Vorbis, depois fica em cache).
 3. Ao terminar, baixe o artefato **Estudio-ipa** (é um .zip com o `Estudio.ipa` dentro).
-4. Se falhar, baixe o artefato **xcodebuild-log** e me mande — ou copie as linhas `error:` do passo
-   "Resumo dos erros". Vermelho com "The job was not acquired by Runner": faltou Mac no GitHub, não é o código. O
+4. Se falhar num passo, o erro aparece escrito na execução "Reexecutar quando falta Mac", que qualquer um lê sem login (o
+   log não): é só me avisar que falhou. Vermelho com "The job was not acquired by Runner": faltou Mac no GitHub, não é o código. O
    `reexecutar.yml` pede de novo sozinho, por quase 6 h, revezando entre os Macs com chip Apple e os Intel (mesmo Xcode e
    mesmo SDK; o app sai igual, só demora mais). Com `[intel]` na mensagem do commit, começa pelos Intel. Para pedir à mão:
    abra a execução › **Re-run jobs**.
@@ -484,9 +501,9 @@ do GT-SRV (`storage.frx9.com`), num endereço secreto. Não passa pelo App Store
   manifest, a página e, por último, o `versao.json`, que é o que o app lê. Outro app entra no esquema com esse script, o
   `Atualizacao.swift` e o secret.
 
-O identificador e a equipe são os do app do TestFlight, então a troca mantém histórico, modelos e logins. O iPhone, porém,
-pode recusar um link assinado por cima de um app que veio do TestFlight (há relatos: toca em Instalar e nada acontece).
-Nesse caso não apague o app antes de salvar o que importa: dá para instalar pelo cabo.
+Link assinado por cima de link assinado mantém histórico, modelos e logins. Por cima do app do TestFlight, não: o iPhone diz
+"“Estúdio” Já Está Instalado" e pede para apagar antes (conferido em 22/12/2026), mesmo com o identificador e a equipe iguais.
+Antes de apagar, salve o que importa com a "Cópia do histórico".
 
 Secrets: `APPLE_TEAM_ID`, `ASC_KEY_ID`, `ASC_ISSUER_ID`, `ASC_KEY_P8`, `DIST_P12`, `DIST_P12_SENHA` e `APPS_ENVIO`. A
 assinatura vale até a data do resumo do workflow; cada build renova. `scripts/asc.py adhoc` recria os perfis com todos os

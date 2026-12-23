@@ -74,6 +74,12 @@ jobs:
       - name: Baixar o ONNX Runtime
         run: bash scripts/baixar-onnxruntime.sh
 
+      - name: Compilar o modelo do timbre da voz
+        run: |
+          mkdir -p vendor-modelos
+          xcrun coremlcompiler compile Modelos/ImpressaoDaVoz.mlpackage vendor-modelos
+          [ -f vendor-modelos/ImpressaoDaVoz.mlmodelc/coremldata.bin ] || { echo "::error::faltou o ImpressaoDaVoz.mlmodelc"; exit 1; }
+
       - name: Gerar o projeto (XcodeGen)
         run: |
           brew install xcodegen

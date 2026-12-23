@@ -585,6 +585,7 @@ final class Estudio {
             repintarFila += 1                 // quem está só esperando a vez volta a mostrar "Na fila"
             return
         }
+        QuedaNasVozes.marcar(nil)             // se o iOS fechar o app agora, não foi o modelo que derrubou
         // só o que está rodando de fato pausa; quem está na fila continua só esperando
         let locais = historico.itens.filter {
             !$0.naNuvem && $0.estado == .processando && tarefas[$0.id] != nil
@@ -737,12 +738,12 @@ final class Estudio {
                 let transcrito = projeto
                 do {
                     let achado = try await self.refazendoAoVoltar(avisar) {
-                        let amostras = try await AudioUtil.amostras(arquivo)
-                        return try await QuemFala.identificar(transcrito, amostras, pessoas: pessoas, avisar: avisar)
+                        let (amostras, canais) = try await AudioUtil.amostrasECanais(arquivo)
+                        return try await QuemFala.identificar(transcrito, amostras, pessoas: pessoas, canais: canais, avisar: avisar)
                     }
                     projeto = achado.projeto
                     projeto.reagrupar()                  // ninguém mexeu nos blocos ainda: refaz já com as trocas de pessoa
-                    if projeto.variosFalantes { projeto.corPorFalante = true } else { nota = Self.soUmaPessoa }
+                    if projeto.variosFalantes { projeto.corPorFalante = true; nota = achado.vozes.notaDoItem } else { nota = Self.soUmaPessoa }
                     achado.vozes.gravar(Originais.arquivo(id, Originais.nomeVozes))
                 } catch is CancellationError {
                     throw CancellationError()
@@ -930,19 +931,19 @@ final class Estudio {
         do {
             let achado = try await refazendoAoVoltar(avisar) { () async throws -> (projeto: ProjetoLegenda, vozes: Vozes)? in
                 avisar("Guardando o áudio", nil)
-                let amostras = try await AudioUtil.amostras(arquivo)
+                let (amostras, canais) = try await AudioUtil.amostrasECanais(arquivo)
                 let copia = Falas.audio(id, n)
                 do { try await Task.detached(priority: .userInitiated) { try AudioUtil.gravarLeve(amostras, em: copia) }.value }
                 catch { Diagnostico.log("cópia leve do áudio falhou: \(error.localizedDescription)") }
                 try Task.checkCancellation()
                 guard let pessoas else { return nil }
-                return try await QuemFala.identificar(transcrito, amostras, pessoas: pessoas, porFrase: porFrase, avisar: avisar)
+                return try await QuemFala.identificar(transcrito, amostras, pessoas: pessoas, porFrase: porFrase, canais: canais, avisar: avisar)
             }
             if let achado {
                 projeto = achado.projeto
                 projeto.modoNome = .sempre
                 achado.vozes.gravar(Falas.vozes(id, n))
-                if !projeto.variosFalantes { nota = Self.soUmaPessoa }
+                nota = projeto.variosFalantes ? achado.vozes.notaDoItem : Self.soUmaPessoa
             }
         } catch is CancellationError {
             throw CancellationError()
@@ -1006,7 +1007,10 @@ final class Estudio {
     private(set) var falasSalvas = 0
 
     /// Identifica (ou refaz) quem fala num item já pronto, sem transcrever de novo. Entra na fila dos trabalhos pesados.
-    func identificarFalantes(_ p: ProjetoLegenda, em arquivo: URL, pessoas: Int, porFrase: Bool = false,
+    /// canais: o que ficou guardado de uma gravação com uma pessoa em cada canal (a cópia do áudio é mono). O modelo é o que
+    /// você escolheu na tela: se ele falhar, avisa em vez de usar o outro.
+    func identificarFalantes(_ p: ProjetoLegenda, em arquivo: URL, pessoas: Int, porFrase: Bool = false, canais: Data? = nil,
+                             com separador: SeparadorVozes = .novo,
                              avisar: @escaping @MainActor (String, Double?) -> Void) async throws -> (projeto: ProjetoLegenda, vozes: Vozes) {
         let dono = UUID()
         defer { liberarVezDoEditor(dono) }
@@ -1016,9 +1020,9 @@ final class Estudio {
         }
         return try await refazendoAoVoltar(avisar) {
             avisar("Lendo o áudio", nil)
-            let amostras = try await AudioUtil.amostras(arquivo)
+            let (amostras, lidos) = try await AudioUtil.amostrasECanais(arquivo)
             try Task.checkCancellation()
-            return try await QuemFala.identificar(p, amostras, pessoas: pessoas, porFrase: porFrase) { msg, f in
+            return try await QuemFala.identificar(p, amostras, pessoas: pessoas, porFrase: porFrase, canais: lidos ?? canais, com: separador, reserva: false) { msg, f in
                 Task { @MainActor in avisar(msg, f) }
             }
         }

@@ -389,13 +389,35 @@ enum AudioUtil {
         return destino
     }
 
-    /// 16 kHz mono, pelo mesmo caminho da transcrição (os tempos batem com os das palavras).
-    static func amostras(_ arquivo: URL) async throws -> [Float] {
+    /// 16 kHz mono, pelo mesmo caminho da transcrição (os tempos batem com os das palavras), e, se a gravação tiver uma pessoa
+    /// em cada canal, quem fala em cada instante (CanaisSeparados).
+    static func amostrasECanais(_ arquivo: URL) async throws -> (amostras: [Float], canais: Data?) {
         let audio = try await extrairAudio(arquivo)
         defer { if audio != arquivo { try? FileManager.default.removeItem(at: audio) } }
         return try await Task.detached(priority: .userInitiated) {
-            try AudioProcessor.loadAudioAsFloatArray(fromPath: audio.path)
+            (try AudioProcessor.loadAudioAsFloatArray(fromPath: audio.path), lados(audio))
         }.value
+    }
+
+    /// A força de cada canal a cada 50 ms, se forem dois e com pessoas diferentes.
+    private static func lados(_ audio: URL) -> Data? {
+        guard let arq = try? AVAudioFile(forReading: audio), arq.processingFormat.channelCount == 2,
+              let buf = AVAudioPCMBuffer(pcmFormat: arq.processingFormat, frameCapacity: 65_536) else { return nil }
+        let quadro = arq.processingFormat.sampleRate * CanaisSeparados.passo       // 1102,5 em 22,05 kHz: arredondar atrasaria
+        var forca: [[Float]] = [[], []], soma: [Float] = [0, 0], n = 0, lidas = 0, limite = Int(quadro)
+        while arq.framePosition < arq.length {
+            guard (try? arq.read(into: buf, frameCount: buf.frameCapacity)) != nil, buf.frameLength > 0, let c = buf.floatChannelData else { break }
+            for i in 0..<Int(buf.frameLength) {
+                soma[0] += c[0][i] * c[0][i]; soma[1] += c[1][i] * c[1][i]
+                n += 1; lidas += 1
+                if lidas >= limite {
+                    for l in 0..<2 { forca[l].append(10 * log10(soma[l] / Float(n) + 1e-10)); soma[l] = 0 }
+                    n = 0
+                    limite = Int(Double(forca[0].count + 1) * quadro)
+                }
+            }
+        }
+        return CanaisSeparados.separar(forca[0], forca[1])
     }
 
     /// Cópia leve do áudio (AAC mono de 16 kHz, uns 20 MB por hora), para ouvir cada trecho depois.

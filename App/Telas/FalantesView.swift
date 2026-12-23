@@ -24,7 +24,7 @@ struct OpcaoQuemFala: View {
         }
         if pessoas != nil {
             Text("Separa as vozes no próprio iPhone. Dizer o número de pessoas costuma acertar mais que o automático."
-                 + (ModelosFalantes.prontos ? "" : " A 1ª vez baixa 11 MB."))
+                 + SeparadorVozes.novo.avisoDeDownload)
                 .font(.footnote).foregroundStyle(Tema.texto2)
             if let nota { Text(nota).font(.footnote).foregroundStyle(Tema.texto2) }
         }
@@ -132,9 +132,10 @@ struct PainelFalantes: View {
     var temAudio = true
     var ouvir: (Double, Double) -> Void
     /// Separa as vozes do áudio do item. O número é o de pessoas (0 = descobrir).
-    var identificar: @MainActor (ProjetoLegenda, Int, @escaping Identificacao.Avisar) async throws -> (projeto: ProjetoLegenda, vozes: Vozes)
+    var identificar: @MainActor (ProjetoLegenda, Int, SeparadorVozes, @escaping Identificacao.Avisar) async throws -> (projeto: ProjetoLegenda, vozes: Vozes)
 
     @State private var pessoas = 0
+    @State private var separador = SeparadorVozes.novo
     @State private var ouvidas: [Int: Int] = [:]     // qual amostra de cada pessoa toca no próximo toque
     private var aviso: String? {
         get { identificacao.aviso }
@@ -310,10 +311,22 @@ struct PainelFalantes: View {
                         .labelsHidden()
                         .pickerStyle(.menu)
                     }
-                    BotaoPrincipal(titulo: projeto.temFalantes ? "Refazer" : "Identificar", icone: "person.2.wave.2") { pedirIdentificacao() }
-                    Text("Separa as vozes no próprio iPhone, sem transcrever de novo."
-                         + (ModelosFalantes.prontos ? "" : " A 1ª vez baixa 11 MB."))
+                    HStack {
+                        Text("Modelo")
+                        Spacer(minLength: 8)
+                        Picker("Modelo", selection: $separador) {
+                            ForEach(SeparadorVozes.allCases) { Text($0.rotulo).tag($0) }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                    }
+                    BotaoPrincipal(titulo: projeto.temFalantes ? "Refazer" : "Identificar", icone: "person.2.wave.2") { comecar() }
+                    Text("Separa as vozes no próprio iPhone, sem transcrever de novo." + separador.avisoDeDownload
+                         + (projeto.temCorrecoes ? " O que você corrigiu à mão fica como está e serve de referência para o resto." : ""))
                         .font(.caption).foregroundStyle(Tema.texto2)
+                    if projeto.temFalantes, let f = feitoCom {
+                        Text(f).font(.caption).foregroundStyle(Tema.texto2)
+                    }
                 } else {
                     Text("O áudio guardado desta transcrição foi apagado, então não dá para separar as vozes. Dá para marcar quem fala à mão.")
                         .font(.footnote).foregroundStyle(Tema.texto2)
@@ -338,20 +351,22 @@ struct PainelFalantes: View {
         }
     }
 
-    private func pedirIdentificacao() {
-        guard projeto.temCorrecoes else { comecar(); return }
-        confirmar = Confirmacao(titulo: "Identificar de novo?",
-                                mensagem: "As correções feitas fala por fala se perdem. Os nomes das pessoas ficam.",
-                                botao: "Identificar", destrutivo: false) { comecar() }
+    /// Com o que esta identificação foi feita (as de antes desta versão não dizem).
+    private var feitoCom: String? {
+        guard let vozes, let s = vozes.separador else { return nil }
+        let com = s == "novo" ? "Feito com o modelo novo." : s == "anterior" ? "Feito com o modelo anterior."
+            : "Feito pelos canais da gravação: uma pessoa em cada lado."
+        return [com, vozes.aviso, vozes.semConferencia.map { "Não deu para conferir frase por frase. (\($0))" }]
+            .compactMap { $0 }.joined(separator: " ")
     }
 
     private func comecar() {
-        let antes = projeto, n = pessoas
+        let antes = projeto, n = pessoas, com = separador
         identificacao.iniciar { avisar in
-            let r = try await identificar(antes, n, avisar)
+            let r = try await identificar(antes, n, com, avisar)
             try Task.checkCancellation()
             var achado = r.projeto
-            achado.herdarNomes(de: antes)
+            if !antes.temCorrecoes { achado.herdarNomes(de: antes) }       // com correções, cada pessoa já ficou com o seu número
             // só quem fala muda: o texto, os blocos e o estilo são os de agora (podem ter mudado enquanto separava)
             var novo = projeto
             novo.receberFalantes(de: achado)
@@ -581,11 +596,13 @@ struct EditorFalas: View {
         carregado = true
     }
 
-    private func identificar(_ p: ProjetoLegenda, _ pessoas: Int,
+    private func identificar(_ p: ProjetoLegenda, _ pessoas: Int, _ separador: SeparadorVozes,
                              _ avisar: @escaping Identificacao.Avisar) async throws -> (projeto: ProjetoLegenda, vozes: Vozes) {
         player.pause()
-        return try await estudio.identificarFalantes(p, em: Falas.audio(item, numero), pessoas: pessoas,
-                                                     porFrase: guardadas?.porFrase == true, avisar: avisar)
+        let porFrase = guardadas?.porFrase == true
+        let canais = vozes?.canais
+        return try await estudio.identificarFalantes(p, em: Falas.audio(item, numero), pessoas: pessoas, porFrase: porFrase,
+                                                     canais: canais, com: separador, avisar: avisar)
     }
 
     private func encerrar() {

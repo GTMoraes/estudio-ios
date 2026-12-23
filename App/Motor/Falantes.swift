@@ -142,7 +142,7 @@ enum AtribuirFalantes {
 
 // MARK: - impressão das vozes
 
-/// A impressão da voz de cada fala: um vetor de 256 números do modelo de vozes. Fica guardada ao lado do
+/// A impressão da voz de cada fala: o vetor que o modelo de timbre devolve (ImpressaoVoz.swift). Fica guardada ao lado do
 /// projeto para rever o resto pelas suas correções na hora, sem reler o áudio.
 struct Vozes: Codable, Equatable {
     struct Fala: Codable, Equatable {
@@ -151,6 +151,20 @@ struct Vozes: Codable, Equatable {
         var v: Data                  // um byte por número: só a direção do vetor importa
     }
     var falas: [Fala] = []
+    /// Gravação com uma pessoa em cada canal: quem fala a cada instante (CanaisSeparados). A cópia guardada do áudio é
+    /// mono, então refazer depende disto.
+    var canais: Data?
+    /// Com o que foi feito: "novo", "anterior" ou "canais". aviso: o que saiu diferente do combinado (o novo falhou, o Neural
+    /// Engine recusou). semConferencia: por que não deu para conferir frase por frase.
+    var separador: String?
+    var aviso: String?
+    var semConferencia: String?
+
+    /// Para o item pronto, quando a identificação saiu pior do que devia.
+    var notaDoItem: String? {
+        if separador == "anterior", let aviso { return "Quem fala: usei o modelo anterior. \(aviso)" }
+        return semConferencia.map { "Quem fala: não deu para conferir frase por frase. (\($0))" }
+    }
 
     static func compactar(_ v: [Float]) -> Data? {
         guard !v.isEmpty, v.allSatisfy({ $0.isFinite }) else { return nil }
@@ -228,30 +242,6 @@ extension ProjetoLegenda {
 
     // MARK: identificação
 
-    /// Marca quem fala em cada palavra e separa os blocos onde a pessoa muda. As pessoas são numeradas pela
-    /// ordem em que aparecem. Devolve quantas ficaram (0 = nada a marcar).
-    @discardableResult
-    mutating func aplicarFalantes(_ trechos: [TrechoFalante], porFrase: Bool = false) -> Int {
-        let temMarcas = palavras.contains { $0.abreTrecho != nil }
-        let ps = palavras.indices.map { i in
-            AtribuirFalantes.Palavra(inicio: palavras[i].inicio, fim: palavras[i].fim,
-                                     fechaFrase: terminaFrase(i, temMarcas: temMarcas),
-                                     virgula: palavras[i].texto.hasSuffix(","))
-        }
-        guard let rotulos = AtribuirFalantes.rotulos(ps, trechos, porFrase: porFrase) else { return 0 }
-        var numero: [Int: Int] = [:]
-        for (i, r) in rotulos.enumerated() {
-            let n = numero[r] ?? numero.count + 1
-            numero[r] = n
-            palavras[i].falante = n
-            palavras[i].falanteFixo = nil
-            palavras[i].duvida = nil
-        }
-        falantes = (1...numero.count).map { Falante(id: $0, nome: Falante.nomePadrao($0)) }
-        separarPorFalante()
-        return numero.count
-    }
-
     /// Um bloco nunca mistura duas pessoas: fecha o bloco em cada troca, sem mexer nos outros cortes.
     mutating func separarPorFalante() {
         guard temFalantes, palavras.count > 1 else { return }
@@ -272,7 +262,7 @@ extension ProjetoLegenda {
             let m = meio(palavras[i])
             while k + 1 < novo.palavras.count, abs(meio(novo.palavras[k + 1]) - m) <= abs(meio(novo.palavras[k]) - m) { k += 1 }
             palavras[i].falante = novo.palavras[k].falante
-            palavras[i].falanteFixo = nil
+            palavras[i].falanteFixo = novo.palavras[k].falanteFixo
             palavras[i].duvida = novo.palavras[k].duvida
         }
         separarPorFalante()
@@ -363,27 +353,6 @@ extension ProjetoLegenda {
 
     // MARK: vozes
 
-    /// Falas para tirar a impressão da voz: palavras seguidas da mesma pessoa, fechando no fim das frases
-    /// (com 1,5 s ou mais), nas pausas longas e em 10 s.
-    func falasParaVoz() -> [Range<Int>] {
-        guard !palavras.isEmpty else { return [] }
-        let temMarcas = palavras.contains { $0.abreTrecho != nil }
-        var saida: [Range<Int>] = []
-        var a = 0
-        for i in palavras.indices {
-            var fecha = i == palavras.count - 1
-            if !fecha {
-                let dur = palavras[i].fim - palavras[a].inicio
-                fecha = palavras[i].falante != palavras[i + 1].falante
-                    || palavras[i + 1].inicio - palavras[i].fim > 1
-                    || (dur >= 1.5 && terminaFrase(i, temMarcas: temMarcas))
-                    || palavras[i + 1].fim - palavras[a].inicio > 10
-            }
-            if fecha { saida.append(a..<(i + 1)); a = i + 1 }
-        }
-        return saida
-    }
-
     /// Junta cada voz guardada com as palavras dela. Pelo tempo, porque o texto pode ter sido corrigido depois.
     private func comVozes(_ v: Vozes) -> [FalaComVoz] {
         let falas = v.falas.sorted { $0.i < $1.i }
@@ -406,26 +375,6 @@ extension ProjetoLegenda {
         }
     }
 
-    /// Marca com dúvida as falas em que a voz ficou quase tão perto de outra pessoa (o editor mostra um "?").
-    mutating func marcarDuvidas(_ v: Vozes) {
-        for i in palavras.indices { palavras[i].duvida = nil }
-        guard variosFalantes else { return }
-        let falas = comVozes(v)
-        var soma: [Int: [Float]] = [:]
-        for f in falas where !f.mista { if let p = f.pessoa { Self.somar(&soma, p, f.v, f.peso) } }
-        for f in falas where !f.fixa && !f.mista {
-            guard let p = f.pessoa, var minha = soma[p] else { continue }
-            for k in f.v.indices { minha[k] -= f.v[k] * f.peso }          // sem ela mesma, senão sempre se parece
-            let resto = minha.reduce(Float(0)) { $0 + $1 * $1 }.squareRoot()
-            guard resto > 0.05 else { continue }                           // é a única fala da pessoa: sem com o que comparar
-            let dela = Vozes.semelhanca(f.v, Vozes.normalizar(minha))
-            let outra = soma.filter { $0.key != p }.map { Vozes.semelhanca(f.v, Vozes.normalizar($0.value)) }.max() ?? -1
-            if dela - outra < 0.08 {
-                for i in f.palavras where palavras[i].falanteFixo != true { palavras[i].duvida = true }
-            }
-        }
-    }
-
     private static func somar(_ soma: inout [Int: [Float]], _ p: Int, _ v: [Float], _ peso: Float) {
         var s = soma[p] ?? Array(repeating: 0, count: v.count)
         guard s.count == v.count else { return }
@@ -433,51 +382,34 @@ extension ProjetoLegenda {
         soma[p] = s
     }
 
-    /// "Rever o resto pelas minhas correções": as falas que você corrigiu viram a referência de cada pessoa e
-    /// as outras vão para a voz mais parecida. O que você marcou à mão não muda. Devolve quantas falas mudaram.
+    /// "Rever o resto pelas minhas correções": as falas que você corrigiu viram a referência de cada pessoa e as outras
+    /// são conferidas de novo pelo timbre. O que você marcou à mão não muda. Devolve quantas falas mudaram.
     @discardableResult
     mutating func reverPelasCorrecoes(_ v: Vozes) -> Int {
-        guard let fs = falantes, fs.count > 1 else { return 0 }
-        let falas = comVozes(v).filter { !$0.mista && $0.pessoa != nil }
-        let fixas = falas.filter(\.fixa)
-        guard !fixas.isEmpty else { return 0 }
-        var semente: [Int: [Float]] = [:]
-        var segundos: [Int: Float] = [:]
-        for f in fixas { Self.somar(&semente, f.pessoa!, f.v, f.peso * 3); segundos[f.pessoa!, default: 0] += f.peso }
-
-        let livres = falas.indices.filter { !falas[$0].fixa }
-        var atual = falas.map { $0.pessoa! }
-        for volta in 0..<6 {
-            // a voz de cada pessoa: as suas correções (valem o triplo) e as falas que estão com ela agora. Na
-            // primeira volta, quem tem correções suficientes entra só com elas: o resto pode estar misturado.
-            var centro = semente
-            for k in livres {
-                let p = atual[k]
-                if volta == 0, let s = semente[p] {
-                    if (segundos[p] ?? 0) >= 2 { continue }
-                    if Vozes.semelhanca(falas[k].v, Vozes.normalizar(s)) < 0.45 { continue }
-                }
-                Self.somar(&centro, p, falas[k].v, falas[k].peso)
-            }
-            let vozes = centro.mapValues { Vozes.normalizar($0) }
-            var mudou = false
-            for k in livres {
-                let notas = vozes.mapValues { Vozes.semelhanca(falas[k].v, $0) }
-                guard let melhor = notas.max(by: { ($0.value, $1.key) < ($1.value, $0.key) }) else { continue }
-                let folga: Float = falas[k].peso < 0.6 ? 0.15 : 0.04        // fala muito curta: só com certeza
-                if melhor.key != atual[k], melhor.value - (notas[atual[k]] ?? -1) >= folga {
-                    atual[k] = melhor.key; mudou = true
-                }
-            }
-            if !mudou { break }
+        guard let ids = falantes?.map(\.id), ids.count > 1 else { return 0 }
+        let falas = comVozes(v).filter { f in !f.mista && f.pessoa.map(ids.contains) == true }
+        guard falas.contains(where: \.fixa) else { return 0 }
+        let temMarcas = palavras.contains { $0.abreTrecho != nil }
+        let pecas = falas.map { f -> PecaFala in
+            let a = f.palavras.min() ?? 0, b = f.palavras.max() ?? 0
+            let troca = a == 0 ? 0 : Conferencia.custoDaTroca(fechaFrase: terminaFrase(a - 1, temMarcas: temMarcas),
+                                                              virgula: palavras[a - 1].texto.hasSuffix(","),
+                                                              pausa: palavras[a].inicio - palavras[a - 1].fim)
+            return PecaFala(palavras: a..<(b + 1), inicio: palavras[a].inicio, fim: palavras[b].fim, troca: troca)
         }
+        let atual = falas.map { f in ids.firstIndex { $0 == f.pessoa } ?? 0 }
+        // quem está com a fala agora conta um pouco; o que decide é o timbre
+        let r = Conferencia.decidir(pecas, ouvido: atual.map { q in ids.indices.map { $0 == q ? 0.6 : 0 } }, vozes: falas.map(\.v),
+                                    pessoas: ids.count, fixas: falas.indices.map { falas[$0].fixa ? atual[$0] : nil })
         var trocadas = 0
-        for k in livres where atual[k] != falas[k].pessoa {
-            trocadas += 1
-            for i in falas[k].palavras where palavras[i].falanteFixo != true { palavras[i].falante = atual[k] }
+        for k in falas.indices where !falas[k].fixa {
+            if r.pessoa[k] != atual[k] { trocadas += 1 }
+            for i in falas[k].palavras where palavras[i].falanteFixo != true {
+                palavras[i].falante = ids[r.pessoa[k]]
+                palavras[i].duvida = r.folga[k] < Conferencia.duvida ? true : nil
+            }
         }
         separarPorFalante()
-        marcarDuvidas(v)
         return trocadas
     }
 
