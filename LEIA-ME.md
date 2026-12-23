@@ -457,7 +457,9 @@ Na voz, os sufixos (`-mix-tratado`, `-voz-tratada`, `-trilha-separada`) continua
 3. Ao terminar, baixe o artefato **Estudio-ipa** (é um .zip com o `Estudio.ipa` dentro).
 4. Se falhar, baixe o artefato **xcodebuild-log** e me mande — ou copie as linhas `error:` do passo
    "Resumo dos erros". Vermelho com "The job was not acquired by Runner": faltou Mac no GitHub, não é o código. O
-   `reexecutar.yml` pede de novo sozinho, por quase 6 h (para pedir à mão: abra a execução › **Re-run jobs**).
+   `reexecutar.yml` pede de novo sozinho, por quase 6 h, revezando entre os Macs com chip Apple e os Intel (mesmo Xcode e
+   mesmo SDK; o app sai igual, só demora mais). Com `[intel]` na mensagem do commit, começa pelos Intel. Para pedir à mão:
+   abra a execução › **Re-run jobs**.
 
 ## Como instalar
 

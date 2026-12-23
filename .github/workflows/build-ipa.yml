@@ -22,8 +22,10 @@ permissions:
 
 jobs:
   ipa:
-    runs-on: macos-26
-    timeout-minutes: 45
+    # Quando falta Mac com chip Apple, a tentativa seguinte (reexecutar.yml) vai para a fila dos Macs Intel. O Xcode e o SDK
+    # são os mesmos e o app sai para arm64 do mesmo jeito; só demora mais. Com [intel] na mensagem do commit, começa por ela.
+    runs-on: ${{ (contains(fromJSON('["2","4","6","8","10","12","14","16","18","20"]'), github.run_attempt) != contains(github.event.head_commit.message, '[intel]')) && 'macos-26-intel' || 'macos-26' }}
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
 
@@ -70,7 +72,14 @@ jobs:
 
       - name: Gerar o projeto (XcodeGen)
         run: |
-          brew install xcodegen
+          if [ "$(uname -m)" = x86_64 ]; then
+            # o Homebrew não tem mais o XcodeGen pronto para Mac Intel; o binário do próprio projeto serve aos dois
+            curl -fsSL --retry 3 -o "$RUNNER_TEMP/xcodegen.zip" https://github.com/yonaskolb/XcodeGen/releases/download/2.49.0/xcodegen.zip
+            unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
+            export PATH="$RUNNER_TEMP/xcodegen/bin:$PATH"
+          else
+            brew install xcodegen
+          fi
           xcodegen generate
 
       - name: Compilar
