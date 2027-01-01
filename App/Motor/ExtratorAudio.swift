@@ -78,18 +78,27 @@ enum ExtratorAudio {
             saida.alwaysCopiesSampleData = false
             guard reader.canAdd(saida) else { throw ErroApp("Não consegui ler o áudio desse arquivo.") }
             reader.add(saida)
-            guard reader.startReading() else {
-                throw ErroApp("Falha ao ler: \(reader.error?.localizedDescription ?? "?")")
-            }
-            let inicioLeitura = inicio       // (var não pode entrar na tarefa separada)
-            // a codificação é trabalho pesado de CPU: roda fora do ator principal
-            try await Task.detached(priority: .userInitiated) {
-                try ExtratorAudio.codificar(reader: reader, saida: saida, destino: destino, mp3: ext == "mp3",
-                              taxa: Int(taxa), canais: canais, o: o, inicio: inicioLeitura, duracao: duracao,
-                              cancel: cancel, progresso: progresso)
-            }.value
+            try await codificar(reader, saida, para: destino, taxa: Int(taxa), canais: canais, o: o, inicio: inicio,
+                                duracao: duracao, cancel: cancel, progresso: progresso)
             return destino
         }
+    }
+
+    /// MP3 (LAME) ou OGG (Vorbis), conforme `o`, a partir de um leitor já pronto, com amostras de 32 bits intercaladas.
+    /// aoLer: refaz cada bloco lido (o volume do editor).
+    static func codificar(_ reader: AVAssetReader, _ saida: AVAssetReaderOutput, para destino: URL, taxa: Int, canais: Int,
+                          o: OpcoesConversao, inicio: CMTime, duracao: Double, cancel: Cancelamento,
+                          progresso: @escaping ConversorVideo.Progresso,
+                          aoLer: (@Sendable (CMSampleBuffer) -> CMSampleBuffer)? = nil) async throws {
+        guard reader.startReading() else {
+            throw ErroApp("Falha ao ler: \(reader.error?.localizedDescription ?? "?")")
+        }
+        // a codificação é trabalho pesado de CPU: roda fora do ator principal
+        try await Task.detached(priority: .userInitiated) {
+            try ExtratorAudio.codificar(reader: reader, saida: saida, destino: destino, mp3: o.formatoAudio == .mp3,
+                                        taxa: taxa, canais: canais, o: o, inicio: inicio, duracao: duracao,
+                                        cancel: cancel, progresso: progresso, aoLer: aoLer)
+        }.value
     }
 
     static func pcm(taxa: Double, canais: Int, float: Bool) -> [String: Any] {
@@ -100,7 +109,8 @@ enum ExtratorAudio {
 
     private static func codificar(reader: AVAssetReader, saida: AVAssetReaderOutput, destino: URL, mp3: Bool,
                                   taxa: Int, canais: Int, o: OpcoesConversao, inicio: CMTime, duracao: Double,
-                                  cancel: Cancelamento, progresso: ConversorVideo.Progresso) throws {
+                                  cancel: Cancelamento, progresso: ConversorVideo.Progresso,
+                                  aoLer: (@Sendable (CMSampleBuffer) -> CMSampleBuffer)?) throws {
         var mp3Cod: OpaquePointer?
         var oggCod: OpaquePointer?
         if mp3 {
@@ -119,7 +129,8 @@ enum ExtratorAudio {
         var ultimo = -1.0
         while falha == nil {
             if cancel.cancelado { falha = "cancelado"; break }
-            guard let amostra = saida.copyNextSampleBuffer() else { break }
+            guard let lida = saida.copyNextSampleBuffer() else { break }
+            let amostra = aoLer?(lida) ?? lida
             guard let bloco = CMSampleBufferGetDataBuffer(amostra) else { continue }
             let bytes = CMBlockBufferGetDataLength(bloco)
             let n = bytes / MemoryLayout<Float>.size

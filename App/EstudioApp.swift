@@ -117,7 +117,7 @@ struct AvisoProcessando: View {
         let ativos = estudio.historico.itens.filter {
             (!$0.naNuvem || $0.convertendoLocal == true) && $0.estado == .processando && estudio.rodando($0.id)
         }
-        return !ativos.isEmpty && ativos.allSatisfy { $0.tipo == .imagem }
+        return !ativos.isEmpty && ativos.allSatisfy { $0.retomada?.tipo == .imagens }        // GIF e WebP de vídeo não seguem
     }
 
     var body: some View {

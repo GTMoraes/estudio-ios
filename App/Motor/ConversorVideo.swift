@@ -225,6 +225,13 @@ struct Enquadramento: Codable, Equatable {
         return e
     }
 
+    /// O mesmo, sem saber em que vídeo foi desenhado (preset, edição que trocou de primeiro vídeo): em "preencher", o recorte e a
+    /// proporção dizem o formato dele.
+    func adaptado(para info: InfoMidia) -> Enquadramento {
+        guard modo == .preencher, proporcao > 0, recorte.largura > 0, recorte.altura > 0, info.largura > 0, info.altura > 0 else { return self }
+        return adaptado(de: (proporcao * recorte.altura / recorte.largura, 1), para: (Double(info.largura), Double(info.altura)))
+    }
+
     static let proporcoes: [(nome: String, valor: Double)] = [
         ("9:16", 9.0 / 16), ("4:5", 0.8), ("1:1", 1), ("4:3", 4.0 / 3), ("16:9", 16.0 / 9),
     ]
@@ -259,7 +266,7 @@ enum PresetConversao: String, CaseIterable, Identifiable {
         case .qualidade: return "Mantém resolução e fps, HEVC com taxa alta; áudio copiado quando dá."
         case .menor: return "HEVC com taxa baixa e no máximo 30 fps."
         case .davinci: return "H.264 SDR 8 bits com taxa de quadros constante (resolve o fps variável do iPhone); taxa alta."
-        case .alvo: return "Você diz quantos MB; a taxa é calculada para caber (uma passagem, fica perto do alvo)."
+        case .alvo: return "Você diz quantos MB; a taxa é calculada para caber. Se passar, o app grava de novo com a taxa corrigida."
         case .cortar: return "Corta o trecho escolhido sem recodificar (perda zero; o corte cai no keyframe)."
         case .audio: return "M4A (copia o AAC quando dá), MP3, OGG ou WAV."
         case .gif: return "Animação que abre em qualquer lugar. Limitado a 256 cores por quadro (degradês e pele ficam com faixas) e arquivo grande; HDR vira SDR. Sem som."
@@ -383,13 +390,57 @@ enum PlanoConversao {
     static func taxaVideo(_ info: InfoMidia, _ o: OpcoesConversao) -> Double {
         switch o.modoTaxa {
         case .alvo:
-            let total = max(0.5, o.alvoMB) * 8_000_000 / duracao(info, o)
-            return max(300_000, (total - audioBps(info, o)) * 0.96)
+            return max(100_000, (totalDoAlvo(info, o) - audioBps(info, o)) * 0.96)
         case .mbps:
             return min(150_000_000, max(300_000, o.mbps * 1_000_000))
         case .qualidade:
             return taxaPorQualidade(info, o, o.qualidade)
         }
+    }
+
+    /// "Tamanho final": bits por segundo que cabem, com o som.
+    private static func totalDoAlvo(_ info: InfoMidia, _ o: OpcoesConversao) -> Double {
+        max(0.5, o.alvoMB) * 8_000_000 / duracao(info, o)
+    }
+
+    /// O que mudar quando o "Tamanho final" é pequeno demais para a duração.
+    struct AjudaDoAlvo: Equatable {
+        var ladoMenor: Int
+        var fps: Int
+        var audioKbps: Int?          // nil = o som fica como está
+        var basta: Bool              // false: nem assim a imagem fica boa
+    }
+
+    /// nil = a imagem fica pelo menos na qualidade Mínima. Senão, a maior resolução (e os quadros e o som) em que ela fica.
+    static func ajudaDoAlvo(_ info: InfoMidia, _ o: OpcoesConversao) -> AjudaDoAlvo? {
+        guard o.acao == .video, o.modoTaxa == .alvo else { return nil }
+        func serve(_ x: OpcoesConversao) -> Bool {
+            let (w, h) = dimensoes(info, x)
+            var bpp = 0.03                                      // a posição "Mínima" da qualidade
+            if x.codec == .h264 { bpp *= 1.5 }
+            if hdrSaida(info, x) { bpp *= 1.25 }
+            return taxaVideo(info, x) >= bpp * Double(w * h) * fpsSaida(info, x)
+        }
+        guard !serve(o) else { return nil }
+        var t = o
+        // o som não leva mais que 1/5 do arquivo (64 kb/s é o mínimo que ainda soa bem)
+        var kbps: Int?
+        let som = audioBps(info, o)
+        if som > 64_000, som > totalDoAlvo(info, o) / 5 {
+            let cabe = Int(totalDoAlvo(info, o) / 5_000)
+            let novo = [160, 128, 96].first { $0 <= cabe && Double($0) * 1000 < som } ?? 64
+            kbps = novo; t.copiarAudio = false; t.audioKbps = novo
+        }
+        let (w, h) = dimensoes(info, o)
+        let tamanhos = [o.ladoMenor] + [1440, 1080, 720, 480].filter { $0 < min(w, h) }
+        let quadros = fpsSaida(info, o) > 31 ? [o.fps, 30] : [o.fps]
+        for lado in tamanhos {
+            for f in quadros {
+                t.ladoMenor = lado; t.fps = f
+                if serve(t) { return AjudaDoAlvo(ladoMenor: lado, fps: f, audioKbps: kbps, basta: true) }
+            }
+        }
+        return AjudaDoAlvo(ladoMenor: t.ladoMenor, fps: t.fps, audioKbps: kbps, basta: false)
     }
 
     static func tamanhoEstimado(_ info: InfoMidia, _ o: OpcoesConversao) -> Int64 {
@@ -418,6 +469,68 @@ enum PlanoConversao {
     }
 }
 
+// MARK: - limite de tamanho
+
+/// "Tamanho final" é um limite. O iPhone grava numa passagem só e às vezes passa um pouco: aí grava de novo, a partir do
+/// original, com a taxa corrigida pelo que saiu.
+enum LimiteTamanho {
+    private static let taxaMinima = 60_000.0
+
+    static func bytes(_ o: OpcoesConversao) -> Int64? {
+        o.acao == .video && o.modoTaxa == .alvo ? Int64(max(0.5, o.alvoMB) * 1_000_000) : nil
+    }
+
+    /// passada: grava com a taxa dada e devolve o arquivo. refazendo: diz à tela quando começa (true) e quando acaba (false) de
+    /// gravar de novo.
+    static func gravar(_ o: OpcoesConversao, taxa primeira: Double, refazendo: (@Sendable (Bool) -> Void)?,
+                       _ passada: (Double) async throws -> URL) async throws -> URL {
+        var taxa = primeira
+        var feito = try await passada(taxa)
+        guard let limite = bytes(o) else { return feito }
+        var refez = false
+        defer { if refez { refazendo?(false) } }
+        for _ in 0..<2 {
+            let total = tamanho(feito)
+            guard total > limite else { break }
+            let trilha = try? await AVURLAsset(url: feito).loadTracks(withMediaType: .video).first
+            let imagem = (try? await trilha?.load(.totalSampleDataLength)) ?? total
+            guard let nova = corrigida(taxa, imagem: imagem, total: total, limite: limite) else { break }
+            try? FileManager.default.removeItem(at: feito)
+            try Task.checkCancellation()
+            refez = true
+            refazendo?(true)
+            taxa = nova
+            feito = try await passada(taxa)
+        }
+        return feito
+    }
+
+    /// O que não é imagem (o som e o índice do arquivo) fica igual; a imagem encolhe na proporção do que passou. nil = gravar
+    /// de novo não adianta: nem na taxa mínima caberia (o som sozinho já passa do limite, por exemplo), ou já está nela.
+    static func corrigida(_ taxa: Double, imagem: Int64, total: Int64, limite: Int64) -> Double? {
+        guard imagem > 0 else { return nil }
+        let cabe = Double(limite) * 0.99 - Double(total - imagem)
+        let precisa = taxa * cabe / Double(imagem) * 0.98
+        guard precisa > taxaMinima * 0.7 else { return nil }
+        let nova = max(taxaMinima, precisa)
+        return nova < taxa * 0.99 ? nova : nil
+    }
+
+    static func tamanho(_ u: URL) -> Int64 {
+        ((try? FileManager.default.attributesOfItem(atPath: u.path))?[.size] as? NSNumber)?.int64Value ?? 0
+    }
+
+    /// Para o item pronto: o que passou do limite mesmo gravando de novo.
+    static func nota(_ arquivos: [(arquivo: URL, opcoes: OpcoesConversao)]) -> String? {
+        let fora = arquivos.filter { a in bytes(a.opcoes).map { tamanho(a.arquivo) > $0 } ?? false }
+        guard let pior = fora.max(by: { tamanho($0.arquivo) < tamanho($1.arquivo) }), let limite = bytes(pior.opcoes) else { return nil }
+        func mb(_ b: Int64) -> String { ByteCountFormatter.string(fromByteCount: b, countStyle: .file) }
+        return (fora.count == 1 ? "Ficou com \(mb(tamanho(pior.arquivo))), acima do limite de \(mb(limite))"
+                                : "\(fora.count) arquivos passaram do limite (o maior ficou com \(mb(tamanho(pior.arquivo))))")
+            + ": nesses ajustes o iPhone não comprime mais que isso. Diminua a resolução, os quadros por segundo, a taxa do som ou a duração."
+    }
+}
+
 // MARK: - execução
 
 /// Sinal de cancelamento visível dentro das filas de GCD.
@@ -433,7 +546,8 @@ enum ConversorVideo {
 
     /// Converte e devolve o arquivo gerado dentro de `pasta`.
     static func converter(_ entrada: URL, info: InfoMidia, opcoes o: OpcoesConversao, pasta: URL,
-                          base: String, progresso: @escaping Progresso) async throws -> URL {
+                          base: String, progresso: @escaping Progresso,
+                          refazendo: (@Sendable (Bool) -> Void)? = nil) async throws -> URL {
         try FileManager.default.createDirectory(at: pasta, withIntermediateDirectories: true)
         let cancel = Cancelamento()
         return try await withTaskCancellationHandler {
@@ -444,8 +558,10 @@ enum ConversorVideo {
                 return try await ExtratorAudio.extrair(entrada, info: info, o: o, pasta: pasta, base: base,
                                                        cancel: cancel, progresso: progresso)
             case .video:
-                return try await recodificar(entrada, info: info, o: o, pasta: pasta, base: base,
-                                             cancel: cancel, progresso: progresso)
+                return try await LimiteTamanho.gravar(o, taxa: PlanoConversao.taxaVideo(info, o), refazendo: refazendo) { taxa in
+                    try await recodificar(entrada, info: info, o: o, taxa: taxa, pasta: pasta, base: base,
+                                          cancel: cancel, progresso: progresso)
+                }
             case .gif, .webpAnimado:
                 return try await Animacao.gerar(entrada, info: info, o: o, pasta: pasta, base: base,
                                                 cancel: cancel, progresso: progresso)
@@ -486,7 +602,7 @@ enum ConversorVideo {
 
     // --- recodificar
 
-    static func recodificar(_ entrada: URL, info: InfoMidia, o: OpcoesConversao, pasta: URL, base: String,
+    static func recodificar(_ entrada: URL, info: InfoMidia, o: OpcoesConversao, taxa: Double, pasta: URL, base: String,
                             cancel: Cancelamento, progresso: @escaping Progresso) async throws -> URL {
         let asset = AVURLAsset(url: entrada)
         guard let vtrack = try await asset.loadTracks(withMediaType: .video).first else {
@@ -499,7 +615,6 @@ enum ConversorVideo {
         let hdr = PlanoConversao.hdrSaida(info, o)
         let (w, h) = PlanoConversao.dimensoes(info, o)
         let fps = PlanoConversao.fpsSaida(info, o)
-        let taxa = PlanoConversao.taxaVideo(info, o)
         let faixa = intervalo(info, o)
 
         // velocidade ≠ 1: lê de uma composição com o tempo escalado (o trecho já vai nela)
@@ -839,12 +954,14 @@ enum ConversorVideo {
 // MARK: - leitura → escrita
 
 enum Bombeador {
-    /// Passa as amostras de cada saída do leitor para a entrada do gravador, em paralelo.
+    /// Passa as amostras de cada saída do leitor para a entrada do gravador, em paralelo. aoLer: refaz cada quadro de vídeo
+    /// como saiu do leitor, ainda no tempo da edição.
     static func bombear(reader: AVAssetReader, writer: AVAssetWriter,
                         pares: [(AVAssetReaderOutput, AVAssetWriterInput)],
                         inicio: CMTime, duracao: Double, cancel: Cancelamento,
                         progresso: @escaping ConversorVideo.Progresso, quadro: CMTime? = nil,
-                        ajustes: [Int: @Sendable (CMSampleBuffer) -> CMSampleBuffer] = [:]) async throws {
+                        ajustes: [Int: @Sendable (CMSampleBuffer) -> CMSampleBuffer] = [:],
+                        aoLer: (@Sendable (CMSampleBuffer) -> CMSampleBuffer)? = nil) async throws {
         guard reader.startReading() else {
             throw ErroApp("Falha ao ler: \(reader.error?.localizedDescription ?? "desconhecida")")
         }
@@ -873,9 +990,10 @@ enum Bombeador {
                         if let grade, !grade.fila.isEmpty {
                             amostra = grade.fila.removeFirst()
                         } else {
-                            guard let lida = saida.copyNextSampleBuffer() else {
+                            guard var lida = saida.copyNextSampleBuffer() else {
                                 entrada.markAsFinished(); fim.valor = true; grupo.leave(); return
                             }
+                            if k == 0, let aoLer, grade?.sobra(lida) != true { lida = aoLer(lida) }
                             if let grade {
                                 grade.receber(lida)
                                 if grade.fila.isEmpty { continue }        // quadro que sobrou (fps menor que o da fonte)
@@ -935,12 +1053,20 @@ enum Bombeador {
 
         init(quadro: CMTime, inicio: CMTime) { self.quadro = quadro; self.inicio = inicio }
 
-        func receber(_ a: CMSampleBuffer) {
+        /// O instante da grade em que o quadro cai (nil = tempo inválido).
+        private func instante(_ a: CMSampleBuffer) -> Int64? {
             let p = CMTimeGetSeconds(CMTimeSubtract(CMSampleBufferGetPresentationTimeStamp(a), inicio))
             let q = CMTimeGetSeconds(quadro)
-            guard p.isFinite, q.isFinite, q > 0 else { fila.append(a); return }
-            var k = Int64((p / q + 0.25).rounded(.down))
-            if anterior == nil { k = max(0, k) }
+            guard p.isFinite, q.isFinite, q > 0 else { return nil }
+            let k = Int64((p / q + 0.25).rounded(.down))
+            return anterior == nil ? max(0, k) : k
+        }
+
+        /// O instante dele já tem quadro: vai ser descartado, não vale a pena tratar.
+        func sobra(_ a: CMSampleBuffer) -> Bool { instante(a).map { $0 < proximo } ?? false }
+
+        func receber(_ a: CMSampleBuffer) {
+            guard let k = instante(a) else { fila.append(a); return }
             if k < proximo { return }
             if let ant = anterior {
                 while proximo < k, let c = copia(ant, proximo) { fila.append(c); proximo += 1 }

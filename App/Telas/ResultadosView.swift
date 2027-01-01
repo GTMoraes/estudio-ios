@@ -306,7 +306,7 @@ struct DetalheView: View {
                                 Button {
                                     if let r = estudio.reabrirEdicao(id) {
                                         editorVideo = AberturaEditor(fontes: r.fontes, nomes: r.fontes.map { $0.lastPathComponent },
-                                                                     projeto: r.projeto)
+                                                                     projeto: r.projeto, escolha: r.escolha)
                                     } else {
                                         aviso = "As cópias dos vídeos usados nesta edição já foram apagadas (Ajustes › Originais)."
                                     }

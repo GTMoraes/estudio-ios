@@ -4,8 +4,8 @@ import CoreMedia
 import ImageIO
 import UniformTypeIdentifiers
 
-/// GIF e WebP animado a partir de um trecho do vídeo: os quadros saem da mesma composição do
-/// conversor (giro, enquadramento, desfoque, velocidade), em SDR 8 bits, no fps escolhido.
+/// GIF e WebP animado a partir de um trecho do vídeo ou de uma edição: os quadros saem da mesma composição do
+/// conversor ou do editor (giro, enquadramento, desfoque, velocidade), em SDR 8 bits, no fps escolhido.
 enum Animacao {
     static func gerar(_ entrada: URL, info: InfoMidia, o: OpcoesConversao, pasta: URL, base: String,
                       cancel: Cancelamento, progresso: @escaping ConversorVideo.Progresso) async throws -> URL {
@@ -51,11 +51,27 @@ enum Animacao {
         saida.alwaysCopiesSampleData = false
         guard reader.canAdd(saida) else { throw ErroApp("O iPhone não conseguiu ler esse vídeo.") }
         reader.add(saida)
+        return try await codificar(reader, saida, w: w, h: h, inicio: veloz ? CMTime.zero : faixa.start,
+                                   total: CMTimeGetSeconds(duracaoSaida), o: o, pasta: pasta, base: base,
+                                   cancel: cancel, progresso: progresso)
+    }
 
+    /// Dos quadros (BGRA, w × h) ao arquivo. aoLer: refaz cada quadro como saiu do leitor.
+    static func codificar(_ reader: AVAssetReader, _ saida: AVAssetReaderOutput, w: Int, h: Int, inicio: CMTime, total duracao: Double,
+                          o: OpcoesConversao, pasta: URL, base: String, cancel: Cancelamento, progresso: @escaping ConversorVideo.Progresso,
+                          aoLer: (@Sendable (CMSampleBuffer) -> CMSampleBuffer)? = nil) async throws -> URL {
         let gif = o.acao == .gif
+        let fps = Double(max(1, o.fpsAnimado))
+        let total = max(0.1, duracao)
+        if gif {
+            // o sistema monta o GIF com todos os quadros na memória: melhor avisar que deixar o iOS fechar o app
+            let precisa = Double(w * h * 4) * total * fps, cabe = Double(os_proc_available_memory()) * 0.7
+            guard cabe <= 0 || precisa < cabe else {
+                throw ErroApp(String(format: "Esse GIF não cabe na memória do iPhone: com essa largura e esses quadros por segundo, cabem uns %.0f s e ele tem %.0f s. Encurte, diminua a largura ou os quadros, ou use o WebP animado.",
+                                     total * cabe / precisa, total))
+            }
+        }
         let destino = Nuvem.semColisao(pasta.appendingPathComponent("\(base).\(gif ? "gif" : "webp")"))
-        let inicio = veloz ? CMTime.zero : faixa.start
-        let total = max(0.1, CMTimeGetSeconds(duracaoSaida))
         let qualidade = Float(o.qualidadeAnimada)
         let repetir = o.repetirAnimado
 
@@ -77,14 +93,16 @@ enum Animacao {
             var ultimo = -1.0
             var n = 0
             var proximo = 0                       // próximo instante (k/fps) ainda sem quadro
-            while let amostra = saida.copyNextSampleBuffer() {
+            while let lida = saida.copyNextSampleBuffer() {
                 if cancel.cancelado { throw CancellationError() }
-                guard let px = CMSampleBufferGetImageBuffer(amostra) else { continue }
-                let tFonte = max(0, CMTimeGetSeconds(CMTimeSubtract(CMSampleBufferGetPresentationTimeStamp(amostra), inicio)))
+                let tFonte = max(0, CMTimeGetSeconds(CMTimeSubtract(CMSampleBufferGetPresentationTimeStamp(lida), inicio)))
                 // cada quadro vai para o instante da grade mais próximo (1/4 de quadro de tolerância);
                 // o que cai num instante já ocupado sobra (a fonte tem mais fps que a animação)
                 let k = Int((tFonte * fps + 0.25).rounded(.down))
                 if k < proximo { continue }
+                let amostra = aoLer?(lida) ?? lida
+                if cancel.cancelado { throw CancellationError() }
+                guard let px = CMSampleBufferGetImageBuffer(amostra) else { continue }
                 // buraco (fps variável): o GIF tem tempo fixo por quadro, então repete o anterior
                 if gif, let anterior = quadrosGif.last { while proximo < k { quadrosGif.append(anterior); proximo += 1 } }
                 proximo = k + 1

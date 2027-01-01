@@ -8,6 +8,8 @@ struct EditorEnquadramento: View {
     let arquivo: URL
     let info: InfoMidia
     @Binding var enquadramento: Enquadramento?
+    /// Na gravação do editor, o quadro vem da edição montada, não de um arquivo.
+    var quadroEm: ((Double) async -> UIImage?)?
     @Environment(\.dismiss) private var fechar
 
     @State private var e = Enquadramento()
@@ -90,7 +92,9 @@ struct EditorEnquadramento: View {
                     }
                     Slider(value: $tempo, in: 0...max(info.duracao, 0.1))
                     Text(e.modo.dica).font(.caption).foregroundStyle(Tema.texto2)
-                    Text("O enquadramento vale para o vídeo inteiro.").font(.caption).foregroundStyle(Tema.texto2)
+                    Text(quadroEm == nil ? "O enquadramento vale para o vídeo inteiro."
+                                         : "O enquadramento vale para a edição inteira. Vídeo de outro formato é enquadrado no mesmo ponto.")
+                        .font(.caption).foregroundStyle(Tema.texto2)
                 }
                 .padding(.horizontal)
             }
@@ -118,6 +122,10 @@ struct EditorEnquadramento: View {
     }
 
     private func carregarQuadro() async {
+        if let quadroEm {
+            if let q = await quadroEm(tempo), !Task.isCancelled { quadro = q }
+            return
+        }
         let g = AVAssetImageGenerator(asset: AVURLAsset(url: arquivo))
         g.appliesPreferredTrackTransform = true
         g.maximumSize = .zero            // resolução cheia: o zoom da prévia mostra os pixels de verdade

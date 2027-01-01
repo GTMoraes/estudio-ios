@@ -1,6 +1,6 @@
 # Teste do separador de vozes
 
-`testar-vozes.yml` roda, num Mac do GitHub, os mesmos arquivos do app (`Nemotron.swift`, `ImpressaoVoz.swift`,
+`rodar.sh` roda, num Mac com chip Apple, os mesmos arquivos do app (`Nemotron.swift`, `ImpressaoVoz.swift`,
 `Conferencia.swift`) com os modelos de verdade, em conversas com o gabarito de quem fala:
 
 - `montada-telefone`: homem e mulher, ela com som de telefone, com muitas respostas curtas;

@@ -281,6 +281,21 @@ Se um modelo fechar o app duas vezes ao carregar, para de tentar sozinho até vo
   `/api/contas…`; as antigas `/api/instagram|reddit/…` continuam, agora para a conta de quem pede.
   Ajustes: todos os modelos (transcrição, tratar voz, CrisperWhisper, alinhador, Chatterbox) baixam, preparam e
   apagam em "Deixar o app pronto"; os cartões de cada função ficam só com as configurações. Sobre mostra a build.
+- Entrega "gravar-edicao" (jan/2027, build nova da 0.22.2): "Gravar edição" tem as opções do conversor, no mesmo painel
+  (`PainelConverter`, modo `.edicao`): predefinições (as suas também), todas as resoluções, fps, cor, Qualidade/Mb/s/Tamanho
+  final, áudio, data e local, enquadramento, GIF e WebP animado. "Só o áudio" sai em M4A, MP3, OGG ou WAV. O padrão continua
+  HEVC, resolução original, qualidade alta. "Editar de novo" e voltar ao editor mantêm as opções (`EscolhaGravacao`).
+  O corte e a velocidade são os da linha do tempo; a informação da edição vem de `ConversorEdicao.info`.
+  Enquadramento na edição (`MontagemEdicao.colocar`): caber e desfocado encaixam cada trecho direto na tela; preencher leva o
+  mesmo ponto para o trecho de outro formato; livre recorta o quadro do 1º vídeo. O fundo desfocado (`FundoDesfocado.swift`)
+  entra depois da composição, quadro a quadro: as barras viram o vídeo desfocado e a parte do vídeo é copiada byte a byte.
+  O recorte de "Preencher" é relativo ao vídeo em que foi desenhado: se o primeiro vídeo da edição muda, ou se vem de um preset
+  seu, passa para o formato do vídeo de agora (`Enquadramento.adaptado(para:)`; no conversor e no lote também).
+- "Tamanho final" virou limite, no conversor, no lote e no editor (`LimiteTamanho`): se o arquivo passa, grava de novo a partir
+  do original com a taxa corrigida, até 2 vezes, e só quando a conta diz que pode caber; se não couber, o item avisa. Em "Cada
+  trecho" vale para cada arquivo.
+  Limite pequeno demais para a duração: a tela avisa e oferece a resolução, os fps e o som que cabem (`ajudaDoAlvo`).
+- GIF e WebP de vídeo não seguem em segundo plano: a faixa do topo dizia que sim, porque o item é do tipo imagem.
 - Entrega "vozes" (dez/2026, build nova da 0.22.2): separador de vozes novo e conferência frase por frase. Ver "Quem fala".
 - Entrega "atualizacao" (dez/2026, build nova da 0.22.2): o app avisa que há versão nova e se atualiza, e o IPA
   assinado sai do GitHub e vai para o GT-SRV. Ver "Como instalar › Link assinado e atualização pelo app".
@@ -427,7 +442,7 @@ Se um modelo fechar o app duas vezes ao carregar, para de tentar sozinho até vo
 - Gravação com uma pessoa em cada canal (comum em sistema de telefonia) dispensa o separador: quem fala sai da força de cada
   lado (`CanaisSeparados`). Fica guardado, porque a cópia do áudio é mono.
 - Limite de 3 h; acima de 30 min o modelo de transcrição sai da memória antes.
-- `testes/vozes` roda isso num Mac do GitHub, com os modelos de verdade, quando algum desses arquivos muda.
+- `testes/vozes` roda isso num Mac, com os modelos de verdade (ver "Testes no Mac").
 - Legenda: aba "Vozes" (ouvir, dar nome, juntar, cor por pessoa, "Fulano:" na frente) e "Quem fala" em cada bloco (só
   ele ou até a próxima troca). Um bloco nunca mistura duas pessoas. Legenda já pronta também pode ser identificada, sem
   transcrever de novo, se o vídeo ainda existir.
@@ -477,6 +492,13 @@ Na voz, os sufixos (`-mix-tratado`, `-voz-tratada`, `-trilha-separada`) continua
    `reexecutar.yml` pede de novo sozinho, por quase 6 h, revezando entre os Macs com chip Apple e os Intel (mesmo Xcode e
    mesmo SDK; o app sai igual, só demora mais). Com `[intel]` na mensagem do commit, começa pelos Intel. Para pedir à mão:
    abra a execução › **Re-run jobs**.
+
+### Testes no Mac
+
+No fim do "Gerar IPA", depois que o IPA já saiu, `testes/no-mac.sh` grava edições e separa vozes com o código do app
+(`testes/edicao`, `testes/vozes`). O resultado fica em "Annotations", na página da execução. Só roda quando mudou algum arquivo
+que eles usam, e num Mac com chip Apple; se falhar, o IPA vale do mesmo jeito. A execução só acaba quando os testes acabam (uns
+minutos depois do IPA): com outro envio esperando, eles ficam para a execução dele.
 
 ## Como instalar
 

@@ -41,6 +41,15 @@ struct ArquivoGuardado: Identifiable {
     var id: String { item.uuidString + "/" + nome }
 }
 
+/// O que o item diz enquanto grava. Muda se o arquivo passa do limite e a gravação recomeça.
+@MainActor
+private final class TextoDaEtapa {
+    private let normal: String
+    private(set) var atual: String
+    init(_ t: String) { normal = t; atual = t }
+    func refazendo(_ sim: Bool) { atual = sim ? normal + ": passou do limite, gravando de novo" : normal }
+}
+
 /// Estado do app e quem executa os trabalhos (no iPhone ou na nuvem).
 @MainActor
 @Observable
@@ -592,8 +601,8 @@ final class Estudio {
                 && !filaLocal.contains($0.id) && !filaLeve.contains($0.id)
         }
         guard !locais.isEmpty else { return }
-        // imagens e downloads do Drive seguem em segundo plano (Atividade ao Vivo)
-        let seguem: (Item) -> Bool = { $0.tipo == .imagem || $0.tipo == .drive }
+        // imagens e downloads do Drive seguem em segundo plano (Atividade ao Vivo); GIF e WebP de vídeo, não
+        let seguem: (Item) -> Bool = { $0.retomada?.tipo == .imagens || $0.tipo == .drive }
         if locais.allSatisfy(seguem) { return }
         for i in locais where !seguem(i) {
             historico.atualizar(i.id, salvarAgora: false) { $0.mensagem = "Pausado: volte ao Estúdio para continuar" }
@@ -1184,10 +1193,14 @@ final class Estudio {
                 let lux = await DetalhesVideo.ambienteLux(arquivo)
                 self.historico.atualizar(id) { $0.origemMidia?.ambienteLux = lux }
             }
+            let texto = TextoDaEtapa("Convertendo no iPhone")
             let saida = try await ConversorVideo.converter(arquivo, info: info, opcoes: opcoes, pasta: item.pasta,
                                                            base: base) { p in
-                Task { @MainActor in self.etapa(id, "Convertendo no iPhone", p) }
+                Task { @MainActor in self.etapa(id, texto.atual, p) }
+            } refazendo: { sim in
+                Task { @MainActor in texto.refazendo(sim) }
             }
+            self.historico.atualizar(id, salvarAgora: false) { $0.nota = LimiteTamanho.nota([(saida, opcoes)]) }
             self.concluir(id, arquivos: [saida.lastPathComponent], inicio: inicio,
                           duracao: PlanoConversao.duracao(info, opcoes))
         }
@@ -1210,7 +1223,8 @@ final class Estudio {
                 aviso = "Não consegui preparar o vídeo \(u.lastPathComponent): \(error.localizedDescription)"; return
             }
         }
-        let tipo: Item.Tipo = modo == .audio ? .audio : .video
+        let animado = opcoes.animado && (modo == .video || modo == .separados)
+        let tipo: Item.Tipo = modo == .audio ? .audio : animado ? .imagem : .video
         let id = novoItem(tipo, titulo, nuvem: false, mensagem: "Gravando a edição", base: base)
         var p = projeto
         p.fontes = copias.map { $0.lastPathComponent }
@@ -1230,11 +1244,18 @@ final class Estudio {
         rodar(id, recomecar: true) {
             try await self.aguardarVez(id)
             guard let item = self.historico.item(id) else { return }
+            let texto = TextoDaEtapa("Gravando a edição")
             let saidas = try await ConversorEdicao.gravar(fontes: fontes, projeto: projeto, opcoes: opcoes, modo: modo,
                                                           pasta: item.pasta, base: base) { p in
-                Task { @MainActor in self.etapa(id, "Gravando a edição", p) }
+                Task { @MainActor in self.etapa(id, texto.atual, p) }
+            } refazendo: { sim in
+                Task { @MainActor in texto.refazendo(sim) }
             }
-            self.historico.atualizar(id, salvarAgora: false) { $0.retomada?.edicao = projeto }
+            let limitados = modo == .video || modo == .separados ? saidas.map { ($0, opcoes) } : []
+            self.historico.atualizar(id, salvarAgora: false) {
+                $0.retomada?.edicao = projeto
+                $0.nota = LimiteTamanho.nota(limitados)
+            }
             self.concluir(id, arquivos: saidas.map { $0.lastPathComponent }, inicio: inicio, duracao: projeto.duracao)
         }
     }
@@ -1274,13 +1295,13 @@ final class Estudio {
         }
     }
 
-    /// "Editar de novo" de um resultado do editor: os vídeos guardados e os trechos usados.
-    func reabrirEdicao(_ id: UUID) -> (fontes: [URL], projeto: ProjetoEdicao)? {
+    /// "Editar de novo" de um resultado do editor: os vídeos guardados, os trechos usados e como foi gravado.
+    func reabrirEdicao(_ id: UUID) -> (fontes: [URL], projeto: ProjetoEdicao, escolha: EscolhaGravacao)? {
         guard let r = historico.item(id)?.reedicao, r.tipo == .edicao, var p = r.edicao else { return nil }
         let urls = r.entradas.map { Originais.arquivo(id, $0) }
         guard urls.allSatisfy({ FileManager.default.fileExists(atPath: $0.path) }) else { return nil }
         p.fontes = r.entradas
-        return (urls, p)
+        return (urls, p, EscolhaGravacao(opcoes: r.conversao, modo: r.modoEdicao))
     }
 
     // --- lote de vídeos (no iPhone): um trabalho só, com a galeria dos resultados
@@ -1350,10 +1371,11 @@ final class Estudio {
                         let info = try await InfoMidia.ler(u)
                         var lux: Double?
                         if info.temVideo && info.hdr != .sdr { lux = await DetalhesVideo.ambienteLux(u) }
+                        let texto = TextoDaEtapa("Convertendo \(k + 1) de \(total)")
                         let saida = try await ConversorVideo.converter(u, info: info, opcoes: opcoes, pasta: item.pasta, base: base) { p in
-                            Task { @MainActor in
-                                self.etapa(id, "Convertendo \(k + 1) de \(total)", (Double(k) + p) / Double(total))
-                            }
+                            Task { @MainActor in self.etapa(id, texto.atual, (Double(k) + p) / Double(total)) }
+                        } refazendo: { sim in
+                            Task { @MainActor in texto.refazendo(sim) }
                         }
                         duracaoTotal += PlanoConversao.duracao(info, opcoes)
                         let nome = saida.lastPathComponent
@@ -1390,6 +1412,8 @@ final class Estudio {
             let nomes = (fim?.saidas ?? []).compactMap { $0 }.filter { !$0.isEmpty }
             let falhas = fim?.falhas ?? []
             if nomes.isEmpty { throw ErroApp(falhas.first ?? "Nenhum vídeo convertido.") }
+            let feitos = zip(fim?.saidas ?? [], conv).compactMap { n, o in n.flatMap { $0.isEmpty ? nil : (item.url($0), o) } }
+            self.historico.atualizar(id, salvarAgora: false) { $0.nota = LimiteTamanho.nota(feitos) }
             self.concluir(id, arquivos: nomes,
                           resumo: falhas.isEmpty ? nil : "Não converti \(falhas.count): " + falhas.joined(separator: "; "),
                           inicio: inicio, duracao: duracaoTotal > 0 ? duracaoTotal : nil)

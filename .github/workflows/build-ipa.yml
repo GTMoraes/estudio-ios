@@ -241,3 +241,22 @@ jobs:
           echo "### O link assinado falhou" >> $GITHUB_STEP_SUMMARY
           echo "O IPA da AltStore saiu normalmente. Copie o texto vermelho do passo \"Assinar pela sua conta (link assinado)\"." >> $GITHUB_STEP_SUMMARY
           exit 1
+
+      # Por último, no mesmo Mac: o que só dá para conferir num Mac (testes/no-mac.sh). O IPA desta execução já saiu e não depende
+      # disto; se outro envio estiver esperando, os testes ficam para ele. Só rodam quando mudou algum arquivo que eles usam. O
+      # resultado fica em "Annotations", nesta página.
+      - name: Testes já feitos com estes arquivos?
+        id: testes
+        if: runner.arch == 'ARM64'
+        continue-on-error: true
+        uses: actions/cache@v4
+        with:
+          path: testes-feitos
+          key: testes-mac-${{ hashFiles('testes/**', 'Modelos/**', 'App/Motor/Edicao.swift', 'App/Motor/FundoDesfocado.swift', 'App/Motor/ConversorVideo.swift', 'App/Motor/Animacao.swift', 'App/Motor/ExtratorAudio.swift', 'App/Motor/Nemotron.swift', 'App/Motor/ImpressaoVoz.swift', 'App/Motor/Conferencia.swift', 'App/Motor/IdentificadorFalantes.swift', 'App/Motor/Falantes.swift', 'App/Motor/Legenda.swift', 'App/Motor/LegendaProjeto.swift') }}
+      - name: Testar no Mac
+        if: runner.arch == 'ARM64' && steps.testes.outputs.cache-hit != 'true'
+        continue-on-error: true
+        timeout-minutes: 20
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash testes/no-mac.sh

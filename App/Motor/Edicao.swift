@@ -87,6 +87,8 @@ struct MontagemEdicao {
     let videoComposition: AVMutableVideoComposition?
     let audioMix: AVMutableAudioMix?
     let ganhos: [GanhoAudio]
+    /// "Caber com fundo desfocado": onde cada trecho fica na tela (FundoDesfocado.swift). Vazio nos outros casos.
+    let areas: [AreaDoTrecho]
     let duracao: Double
     let temEspacos: Bool
 
@@ -98,10 +100,49 @@ struct MontagemEdicao {
         return CGSize(width: abs(r.width), height: abs(r.height))
     }
 
+    /// Onde o quadro de um trecho (W × H, já girado) cai na tela. quadro: o tamanho do primeiro vídeo, sobre o qual o
+    /// enquadramento foi desenhado. A área é a parte da tela que o trecho ocupa (o resto é preto).
+    static func colocar(_ W: CGFloat, _ H: CGFloat, na tela: CGSize, quadro: CGSize, _ e: Enquadramento?) -> (CGAffineTransform, CGRect) {
+        /// Inteiro dentro de uma área, centrado. Com a mesma proporção, preenche (o arredondamento para par deixaria ~1 px).
+        func inteiro(em a: CGSize) -> CGAffineTransform {
+            if abs(W / H - a.width / a.height) < 0.01 { return CGAffineTransform(scaleX: a.width / W, y: a.height / H) }
+            let s = min(a.width / W, a.height / H)
+            return CGAffineTransform(scaleX: s, y: s)
+                .concatenating(CGAffineTransform(translationX: (a.width - W * s) / 2, y: (a.height - H * s) / 2))
+        }
+        /// O pedaço `r` de um quadro w × h ocupa a tela toda.
+        func recortar(_ r: Recorte, _ w: CGFloat, _ h: CGFloat) -> CGAffineTransform {
+            CGAffineTransform(translationX: -CGFloat(r.x) * w, y: -CGFloat(r.y) * h)
+                .concatenating(CGAffineTransform(scaleX: tela.width / max(1, CGFloat(r.largura) * w),
+                                                 y: tela.height / max(1, CGFloat(r.altura) * h)))
+        }
+        let toda = CGRect(origin: .zero, size: tela)
+        switch e?.modo {
+        case .preencher?:
+            // trecho de outro formato: o mesmo ponto e o mesmo tamanho relativo, na proporção do resultado
+            let r = e!.adaptado(de: (Double(quadro.width), Double(quadro.height)), para: (Double(W), Double(H))).recorte
+            return (recortar(r, W, H), toda)
+        case .livre?:
+            return (inteiro(em: quadro).concatenating(recortar(e!.recorte, quadro.width, quadro.height)), toda)
+        case .desfocar?:
+            guard abs(W / H - tela.width / tela.height) >= 0.01 else { return (inteiro(em: tela), toda) }
+            // em pixels pares: a parte do vídeo é copiada sem conta nenhuma e a cor vem de dois em dois pixels
+            let s = min(tela.width / W, tela.height / H)
+            func par(_ x: CGFloat) -> CGFloat { (x / 2).rounded() * 2 }
+            let w = min(tela.width, max(2, par(W * s))), h = min(tela.height, max(2, par(H * s)))
+            let a = CGRect(x: par((tela.width - w) / 2), y: par((tela.height - h) / 2), width: w, height: h)
+            return (CGAffineTransform(scaleX: w / W, y: h / H).concatenating(CGAffineTransform(translationX: a.minX, y: a.minY)), a)
+        default:
+            return (inteiro(em: tela), toda)
+        }
+    }
+
     /// `tela`: tamanho do resultado. `fpsGrade`: nil = prévia (1/fps); com valor = gravação
     /// (o tempo dos quadros vem da própria trilha, como na conversão; com espaços vazios, grade fixa).
+    /// `quadro`: tamanho do primeiro vídeo, quando há enquadramento.
     static func montar(fontes: [URL], trechos: [TrechoEdicao], tela: CGSize, fps: Double,
-                       cor: [String: String]?, fpsGrade: Double? = nil) async throws -> MontagemEdicao {
+                       cor: [String: String]?, fpsGrade: Double? = nil,
+                       enquadramento: Enquadramento? = nil, quadro: CGSize? = nil) async throws -> MontagemEdicao {
         let lista = ProjetoEdicao.posicionados(trechos).filter { $0.duracaoOrigem > 0.01 }
         guard !lista.isEmpty else { throw ErroApp("A edição está vazia.") }
         let comp = AVMutableComposition()
@@ -110,6 +151,7 @@ struct MontagemEdicao {
         let ts: CMTimeScale = 600
         var fimV = CMTime.zero, fimA = CMTime.zero      // onde cada trilha termina agora
         var transformacoes: [(CMTime, CGAffineTransform)] = []
+        var areas: [AreaDoTrecho] = []
         var ganhos: [GanhoAudio] = []
         var temVideo = false, temAudio = false
         var assets: [Int: AVURLAsset] = [:]
@@ -133,6 +175,7 @@ struct MontagemEdicao {
             var cursor = CMTime(seconds: t.naLinha, preferredTimescale: ts)
             let ocupado = CMTimeMaximum(fimV, fimA)
             if CMTimeCompare(cursor, ocupado) < 0 { cursor = ocupado }
+            var area: CGRect?
 
             if let v = try await asset.loadTracks(withMediaType: .video).first, let cv {
                 let existe = try await v.load(.timeRange)
@@ -148,15 +191,9 @@ struct MontagemEdicao {
                     let ex = CGRect(origin: .zero, size: tam).applying(pt)
                     let W = max(abs(ex.width), 1), H = max(abs(ex.height), 1)
                     let base = pt.concatenating(CGAffineTransform(translationX: -ex.minX, y: -ex.minY))
-                    let pos: CGAffineTransform
-                    if abs(W / H - tela.width / tela.height) < 0.01 {
-                        pos = CGAffineTransform(scaleX: tela.width / W, y: tela.height / H)
-                    } else {
-                        let s = min(tela.width / W, tela.height / H)
-                        pos = CGAffineTransform(scaleX: s, y: s)
-                            .concatenating(CGAffineTransform(translationX: (tela.width - W * s) / 2, y: (tela.height - H * s) / 2))
-                    }
+                    let (pos, a) = colocar(W, H, na: tela, quadro: quadro ?? CGSize(width: W, height: H), enquadramento)
                     transformacoes.append((cursor, base.concatenating(pos)))
+                    area = a
                 }
             }
             // mudo: o som do trecho nem entra (silêncio garantido)
@@ -181,6 +218,9 @@ struct MontagemEdicao {
                     return CMTimeAdd(cursor, CMTimeMultiplyByFloat64(CMTimeSubtract(f, cursor), multiplier: 1.0 / v))
                 }
                 fimV = reescala(fimV); fimA = reescala(fimA)
+            }
+            if enquadramento?.modo == .desfocar, let area {
+                areas.append(AreaDoTrecho(inicio: cursor, fim: CMTimeAdd(cursor, novo), area: area))
             }
             if t.volume > 0.001 && abs(t.volume - 1) > 0.001 {
                 let ini = CMTimeGetSeconds(cursor)
@@ -245,7 +285,7 @@ struct MontagemEdicao {
             }
         }
         return MontagemEdicao(composicao: comp, video: temVideo ? cv : nil, audio: temAudio ? ca : nil,
-                              videoComposition: vc, audioMix: mix, ganhos: ganhos,
+                              videoComposition: vc, audioMix: mix, ganhos: ganhos, areas: areas,
                               duracao: CMTimeGetSeconds(comp.duration), temEspacos: espacos)
     }
 }
@@ -317,13 +357,14 @@ final class ProcessadorGanho: @unchecked Sendable {
         }
     }
 
-    /// Gravação: amostras PCM de 16 bits intercaladas. Sem nada a mudar, devolve a mesma.
+    /// Gravação: amostras PCM intercaladas, de 16 bits ou de 32 com vírgula. Sem nada a mudar, devolve a mesma.
     func aplicar(em sb: CMSampleBuffer) -> CMSampleBuffer {
         guard !ganhos.isEmpty,
               let fd = CMSampleBufferGetFormatDescription(sb),
               let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(fd)?.pointee,
-              asbd.mBitsPerChannel == 16, asbd.mFormatFlags & kAudioFormatFlagIsFloat == 0,
               let bloco = CMSampleBufferGetDataBuffer(sb) else { return sb }
+        let virgula = asbd.mFormatFlags & kAudioFormatFlagIsFloat != 0
+        guard asbd.mBitsPerChannel == (virgula ? 32 : 16) else { return sb }
         let n = CMSampleBufferGetNumSamples(sb)
         let canais = max(1, Int(asbd.mChannelsPerFrame))
         let taxa = asbd.mSampleRate > 0 ? asbd.mSampleRate : 48000
@@ -331,17 +372,24 @@ final class ProcessadorGanho: @unchecked Sendable {
         guard n > 0, t0.isFinite else { return sb }
         let t1 = t0 + Double(n) / taxa
         guard ganhos.contains(where: { $0.fim > t0 && $0.inicio < t1 }) else { envelope = 1; return sb }
-        let bytes = n * canais * 2
+        let bytes = n * canais * (virgula ? 4 : 2)
         guard CMBlockBufferGetDataLength(bloco) >= bytes else { return sb }
-        var dados = [Int16](repeating: 0, count: n * canais)
+        var dados = [UInt8](repeating: 0, count: bytes)
         let r = dados.withUnsafeMutableBytes { p in
             CMBlockBufferCopyDataBytes(bloco, atOffset: 0, dataLength: bytes, destination: p.baseAddress!)
         }
         guard r == kCMBlockBufferNoErr else { return sb }
-        dados.withUnsafeMutableBufferPointer { d in
-            processar(t0: t0, taxa: taxa, quadros: n, canais: canais,
-                      ler: { i, c in Float(d[i * canais + c]) / 32768 },
-                      gravar: { i, c, v in d[i * canais + c] = Int16(clamping: Int((v * 32768).rounded())) })
+        dados.withUnsafeMutableBytes { crus in
+            if virgula {
+                let d = crus.bindMemory(to: Float.self)
+                processar(t0: t0, taxa: taxa, quadros: n, canais: canais,
+                          ler: { i, c in d[i * canais + c] }, gravar: { i, c, v in d[i * canais + c] = v })
+            } else {
+                let d = crus.bindMemory(to: Int16.self)
+                processar(t0: t0, taxa: taxa, quadros: n, canais: canais,
+                          ler: { i, c in Float(d[i * canais + c]) / 32768 },
+                          gravar: { i, c, v in d[i * canais + c] = Int16(clamping: Int((v * 32768).rounded())) })
+            }
         }
         var novoBloco: CMBlockBuffer?
         guard CMBlockBufferCreateWithMemoryBlock(allocator: kCFAllocatorDefault, memoryBlock: nil, blockLength: bytes,
@@ -433,9 +481,11 @@ final class ProcessadorGanho: @unchecked Sendable {
 // MARK: - gravação
 
 enum ConversorEdicao {
-    /// Grava a edição em `pasta`. Devolve os arquivos gerados.
+    /// Grava a edição em `pasta`. Devolve os arquivos gerados. O modo diz o que sai (um arquivo, um por trecho, só o som); as
+    /// opções, como: vídeo, GIF ou WebP animado, com o tamanho, a cor e o enquadramento do conversor.
     static func gravar(fontes: [URL], projeto: ProjetoEdicao, opcoes o: OpcoesConversao, modo: ModoGravacaoEdicao,
-                       pasta: URL, base: String, progresso: @escaping ConversorVideo.Progresso) async throws -> [URL] {
+                       pasta: URL, base: String, progresso: @escaping ConversorVideo.Progresso,
+                       refazendo: (@Sendable (Bool) -> Void)? = nil) async throws -> [URL] {
         try FileManager.default.createDirectory(at: pasta, withIntermediateDirectories: true)
         let trechos = projeto.trechos.filter { $0.duracaoOrigem > 0.01 }
         guard !trechos.isEmpty else { throw ErroApp("A edição está vazia.") }
@@ -452,53 +502,121 @@ enum ConversorEdicao {
                 return [try await ConversorVideo.cortarSemRecodificar(fontes[t.fonte], info: info, o: oc, pasta: pasta,
                                                                       base: base, progresso: progresso)]
             case .audio:
-                return [try await gravarAudio(fontes: fontes, trechos: trechos, pasta: pasta, base: base,
+                return [try await gravarAudio(fontes: fontes, trechos: trechos, o: o, pasta: pasta, base: base,
                                               cancel: cancel, progresso: progresso)]
             case .video:
-                return [try await gravarVideo(fontes: fontes, trechos: trechos, o: o, pasta: pasta, base: base,
-                                              cancel: cancel, progresso: progresso)]
+                return [try await gravarImagem(fontes: fontes, trechos: trechos, o: o, pasta: pasta, base: base,
+                                               cancel: cancel, progresso: progresso, refazendo: refazendo)]
             case .separados:
                 var saida: [URL] = []
                 let lista = ProjetoEdicao.posicionados(trechos)
+                let primeiro = try await MontagemEdicao.tamanhoExibicao(AVURLAsset(url: fontes[lista[0].fonte]))
                 for (k, t0) in lista.enumerated() {
                     try Task.checkCancellation()
                     var t = t0
                     t.posicao = 0                      // cada arquivo começa no próprio trecho
+                    // o enquadramento foi desenhado sobre o primeiro vídeo: o de outro formato leva o dele
+                    var oc = o
+                    if let e = o.enquadramento, let de = primeiro,
+                       let para = try await MontagemEdicao.tamanhoExibicao(AVURLAsset(url: fontes[t.fonte])) {
+                        oc.enquadramento = e.adaptado(de: (Double(de.width), Double(de.height)), para: (Double(para.width), Double(para.height)))
+                    }
                     let nome = base + "-" + String(format: "%02d", k + 1)
                     let n = Double(lista.count)
-                    saida.append(try await gravarVideo(fontes: fontes, trechos: [t], o: o, pasta: pasta, base: nome,
-                                                       cancel: cancel, progresso: { p in progresso((Double(k) + p) / n) }))
+                    saida.append(try await gravarImagem(fontes: fontes, trechos: [t], o: oc, pasta: pasta, base: nome, cancel: cancel,
+                                                        progresso: { p in progresso((Double(k) + p) / n) }, refazendo: refazendo))
                 }
                 return saida
             }
         } onCancel: { cancel.cancelar() }
     }
 
-    /// Formato, cor e fps do resultado: os do primeiro vídeo.
-    static func plano(fontes: [URL], trechos: [TrechoEdicao], o: OpcoesConversao) async throws
-        -> (info: InfoMidia, w: Int, h: Int, hdr: Bool, cor: [String: String], fps: Double) {
-        guard let primeiro = ProjetoEdicao.posicionados(trechos).first else { throw ErroApp("A edição está vazia.") }
-        var info = try await InfoMidia.ler(fontes[primeiro.fonte])
-        guard info.temVideo else { throw ErroApp("O primeiro trecho não tem vídeo.") }
-        info.duracao = ProjetoEdicao(fontes: [], trechos: trechos).duracao
-        var oc = o
-        oc.inicio = nil; oc.fim = nil; oc.velocidade = 1; oc.enquadramento = nil; oc.legenda = nil; oc.acao = .video
-        let (w, h) = PlanoConversao.dimensoes(info, oc)
-        let hdr = PlanoConversao.hdrSaida(info, oc)
-        return (info, w, h, hdr, ConversorVideo.coresDeSaida(info, hdr: hdr), PlanoConversao.fpsSaida(info, oc))
+    /// O que a conversão precisa saber da edição: o formato é o do primeiro vídeo; a duração e o som, os da linha do tempo.
+    static func info(fontes: [URL], trechos: [TrechoEdicao]) async throws -> InfoMidia {
+        let lista = ProjetoEdicao.posicionados(trechos).filter { $0.duracaoOrigem > 0.01 && fontes.indices.contains($0.fonte) }
+        guard let primeiro = lista.first else { throw ErroApp("A edição está vazia.") }
+        var lidas: [Int: InfoMidia] = [:]
+        func ler(_ k: Int) async throws -> InfoMidia {
+            if let i = lidas[k] { return i }
+            let i = try await InfoMidia.ler(fontes[k])
+            lidas[k] = i
+            return i
+        }
+        var info = try await ler(primeiro.fonte)
+        info.duracao = ProjetoEdicao(fontes: [], trechos: lista).duracao
+        info.tamanhoBytes = 0
+        info.temAudio = false
+        info.audioAAC = false                          // o som da edição é sempre refeito: não há o que copiar
+        info.canais = 1
+        for t in lista where t.volume > 0.001 {
+            let i = try await ler(t.fonte)
+            guard i.temAudio else { continue }
+            if !info.temAudio { info.taxaAudio = i.taxaAudio }
+            info.temAudio = true
+            info.canais = max(info.canais, min(2, i.canais))
+        }
+        return info
     }
 
-    static func gravarVideo(fontes: [URL], trechos: [TrechoEdicao], o: OpcoesConversao, pasta: URL, base: String,
-                            cancel: Cancelamento, progresso: @escaping ConversorVideo.Progresso) async throws -> URL {
+    /// As opções que valem numa edição: o corte e a velocidade são os da linha do tempo.
+    private static func daEdicao(_ o: OpcoesConversao) -> OpcoesConversao {
         var oc = o
-        oc.inicio = nil; oc.fim = nil; oc.velocidade = 1; oc.enquadramento = nil; oc.legenda = nil; oc.acao = .video
+        oc.inicio = nil; oc.fim = nil; oc.velocidade = 1; oc.legenda = nil
+        if !oc.animado { oc.acao = .video }
+        return oc
+    }
+
+    /// Formato, cor e fps do resultado.
+    static func plano(fontes: [URL], trechos: [TrechoEdicao], o oc: OpcoesConversao) async throws
+        -> (info: InfoMidia, w: Int, h: Int, hdr: Bool, cor: [String: String], fps: Double) {
+        let info = try await Self.info(fontes: fontes, trechos: trechos)
+        guard info.temVideo else { throw ErroApp("O primeiro trecho não tem vídeo.") }
+        let (w, h) = PlanoConversao.dimensoesSaida(info, oc)
+        let hdr = PlanoConversao.hdrSaida(info, oc)
+        return (info, w, h, hdr, ConversorVideo.coresDeSaida(info, hdr: hdr),
+                oc.animado ? Double(max(1, oc.fpsAnimado)) : PlanoConversao.fpsSaida(info, oc))
+    }
+
+    /// Vídeo, GIF ou WebP animado, conforme as opções.
+    private static func gravarImagem(fontes: [URL], trechos: [TrechoEdicao], o: OpcoesConversao, pasta: URL, base: String,
+                                     cancel: Cancelamento, progresso: @escaping ConversorVideo.Progresso,
+                                     refazendo: (@Sendable (Bool) -> Void)?) async throws -> URL {
+        let oc = daEdicao(o)
         let p = try await plano(fontes: fontes, trechos: trechos, o: oc)
         let maisRapido = trechos.map { $0.velocidade }.max() ?? 1
         let fpsFonte = (p.info.fps > 1 ? p.info.fps : 30) * max(1, maisRapido)
         let m = try await MontagemEdicao.montar(fontes: fontes, trechos: trechos, tela: CGSize(width: p.w, height: p.h),
-                                                fps: p.fps, cor: p.cor, fpsGrade: min(480, fpsFonte * 2))
+                                                fps: p.fps, cor: p.cor, fpsGrade: min(480, fpsFonte * 2),
+                                                enquadramento: oc.enquadramento,
+                                                quadro: CGSize(width: max(p.info.largura, 2), height: max(p.info.altura, 2)))
         guard let cv = m.video, let vcomp = m.videoComposition else { throw ErroApp("A edição não tem vídeo.") }
+        let fundo = m.areas.isEmpty ? nil : FundoDesfocado(m.areas) { cancel.cancelar() }
+        /// Se o fundo desfocado falhou, a gravação foi parada por ele: o erro é esse, não um cancelamento.
+        func conferindo(_ grava: () async throws -> URL) async throws -> URL {
+            do { return try await grava() } catch {
+                if let f = fundo?.falha { throw ErroApp("Não consegui fazer o fundo desfocado: \(f)") }
+                throw error
+            }
+        }
+        if oc.animado {
+            return try await conferindo {
+                try await gravarAnimado(m, cv, vcomp, p.w, p.h, oc, fundo, pasta: pasta, base: base, cancel: cancel, progresso: progresso)
+            }
+        }
+        var info = p.info
+        info.temAudio = m.audio != nil
+        return try await LimiteTamanho.gravar(oc, taxa: PlanoConversao.taxaVideo(info, oc), refazendo: refazendo) { taxa in
+            try await conferindo {
+                try await gravarVideo(m, cv, vcomp, p, oc, taxa: taxa, fundo, fonte: fontes[ProjetoEdicao.posicionados(trechos)[0].fonte],
+                                      pasta: pasta, base: base, cancel: cancel, progresso: progresso)
+            }
+        }
+    }
 
+    private static func gravarVideo(_ m: MontagemEdicao, _ cv: AVAssetTrack, _ vcomp: AVVideoComposition,
+                                    _ p: (info: InfoMidia, w: Int, h: Int, hdr: Bool, cor: [String: String], fps: Double),
+                                    _ oc: OpcoesConversao, taxa: Double, _ fundo: FundoDesfocado?, fonte: URL, pasta: URL, base: String,
+                                    cancel: Cancelamento, progresso: @escaping ConversorVideo.Progresso) async throws -> URL {
         let reader = try AVAssetReader(asset: m.composicao)
         let formatoPixel = p.hdr ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         let vOut = AVAssetReaderVideoCompositionOutput(videoTracks: [cv],
@@ -511,14 +629,13 @@ enum ConversorEdicao {
         let destino = Nuvem.semColisao(pasta.appendingPathComponent("\(base).mp4"))
         let writer = try AVAssetWriter(outputURL: destino, fileType: .mp4)
         writer.shouldOptimizeForNetworkUse = true
-        let primeiro = AVURLAsset(url: fontes[ProjetoEdicao.posicionados(trechos)[0].fonte])
+        let primeiro = AVURLAsset(url: fonte)
         writer.metadata = await ConversorVideo.metadadosSaida(primeiro, o: oc)
         var ambiente: Data?
         if p.hdr, let v0 = try await primeiro.loadTracks(withMediaType: .video).first,
            let fd = try await v0.load(.formatDescriptions).first {
             ambiente = CMFormatDescriptionGetExtension(fd, extensionKey: ConversorVideo.chaveAmbiente as CFString) as? Data
         }
-        let taxa = PlanoConversao.taxaPorQualidade(p.info, oc, oc.qualidade)
         let vIn = AVAssetWriterInput(mediaType: .video,
                                      outputSettings: try ConversorVideo.ajustesVideo(writer, o: oc, info: p.info, w: p.w, h: p.h,
                                                                                     fps: p.fps, taxa: taxa, hdr: p.hdr,
@@ -528,11 +645,7 @@ enum ConversorEdicao {
 
         var pares: [(AVAssetReaderOutput, AVAssetWriterInput)] = [(vOut as AVAssetReaderOutput, vIn)]
         if let ca = m.audio {
-            let pcm: [String: Any] = [
-                AVFormatIDKey: kAudioFormatLinearPCM, AVLinearPCMBitDepthKey: 16,
-                AVLinearPCMIsFloatKey: false, AVLinearPCMIsNonInterleaved: false,
-                AVLinearPCMIsBigEndianKey: false, AVNumberOfChannelsKey: 2, AVSampleRateKey: 48000]
-            let aOut = AVAssetReaderAudioMixOutput(audioTracks: [ca], audioSettings: pcm)
+            let aOut = AVAssetReaderAudioMixOutput(audioTracks: [ca], audioSettings: ExtratorAudio.pcm(taxa: 48000, canais: 2, float: false))
             aOut.audioTimePitchAlgorithm = .spectral          // velocidade sem mudar o tom
             aOut.alwaysCopiesSampleData = false               // o volume entra nas amostras (ver `ganhos`)
             let aIn = AVAssetWriterInput(mediaType: .audio, outputSettings: [
@@ -543,47 +656,78 @@ enum ConversorEdicao {
                 reader.add(aOut); writer.add(aIn); pares.append((aOut, aIn))
             }
         }
-        let ganhos = m.ganhos
         var ajustes: [Int: @Sendable (CMSampleBuffer) -> CMSampleBuffer] = [:]
-        if !ganhos.isEmpty && pares.count > 1 {
-            let proc = ProcessadorGanho(ganhos)
+        if !m.ganhos.isEmpty && pares.count > 1 {
+            let proc = ProcessadorGanho(m.ganhos)
             ajustes[1] = { proc.aplicar(em: $0) }
         }
+        var aoLer: (@Sendable (CMSampleBuffer) -> CMSampleBuffer)?
+        if let fundo { aoLer = { fundo.aplicar(em: $0) } }
         try await Bombeador.bombear(reader: reader, writer: writer, pares: pares, inicio: .zero, duracao: m.duracao,
                                     cancel: cancel, progresso: progresso, quadro: ConversorVideo.duracaoDoQuadro(p.fps),
-                                    ajustes: ajustes)
+                                    ajustes: ajustes, aoLer: aoLer)
         return destino
     }
 
-    static func gravarAudio(fontes: [URL], trechos: [TrechoEdicao], pasta: URL, base: String,
+    private static func gravarAnimado(_ m: MontagemEdicao, _ cv: AVAssetTrack, _ vcomp: AVVideoComposition, _ w: Int, _ h: Int,
+                                      _ oc: OpcoesConversao, _ fundo: FundoDesfocado?, pasta: URL, base: String,
+                                      cancel: Cancelamento, progresso: @escaping ConversorVideo.Progresso) async throws -> URL {
+        let reader = try AVAssetReader(asset: m.composicao)
+        let saida = AVAssetReaderVideoCompositionOutput(videoTracks: [cv],
+                                                        videoSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA])
+        saida.videoComposition = vcomp
+        saida.alwaysCopiesSampleData = false
+        guard reader.canAdd(saida) else { throw ErroApp("O iPhone não conseguiu ler a edição.") }
+        reader.add(saida)
+        var aoLer: (@Sendable (CMSampleBuffer) -> CMSampleBuffer)?
+        if let fundo { aoLer = { fundo.aplicar(em: $0) } }
+        return try await Animacao.codificar(reader, saida, w: w, h: h, inicio: .zero, total: m.duracao, o: oc, pasta: pasta, base: base,
+                                            cancel: cancel, progresso: progresso, aoLer: aoLer)
+    }
+
+    /// Só o som da edição: M4A, MP3, OGG ou WAV.
+    static func gravarAudio(fontes: [URL], trechos: [TrechoEdicao], o: OpcoesConversao, pasta: URL, base: String,
                             cancel: Cancelamento, progresso: @escaping ConversorVideo.Progresso) async throws -> URL {
+        let info = try await Self.info(fontes: fontes, trechos: trechos)
         let m = try await MontagemEdicao.montar(fontes: fontes, trechos: trechos, tela: CGSize(width: 16, height: 16),
                                                 fps: 30, cor: nil)
         guard let ca = m.audio else { throw ErroApp("Esses trechos não têm áudio.") }
+        let formato = o.formatoAudio
+        let comCodificador = formato == .mp3 || formato == .ogg         // LAME e Vorbis, compilados no app
+        let canais = formato == .m4a ? 2 : info.canais
+        let taxa: Double
+        switch formato {
+        case .m4a: taxa = 48000
+        case .wav: taxa = o.wavTaxa > 0 ? Double(o.wavTaxa) : (info.taxaAudio > 0 ? info.taxaAudio : 48000)
+        case .mp3, .ogg: taxa = info.taxaAudio == 44100 ? 44100 : 48000
+        }
+        let pcm = ExtratorAudio.pcm(taxa: taxa, canais: canais, float: comCodificador)
         let reader = try AVAssetReader(asset: m.composicao)
-        let pcm: [String: Any] = [
-            AVFormatIDKey: kAudioFormatLinearPCM, AVLinearPCMBitDepthKey: 16,
-            AVLinearPCMIsFloatKey: false, AVLinearPCMIsNonInterleaved: false,
-            AVLinearPCMIsBigEndianKey: false, AVNumberOfChannelsKey: 2, AVSampleRateKey: 48000]
         let aOut = AVAssetReaderAudioMixOutput(audioTracks: [ca], audioSettings: pcm)
         aOut.audioTimePitchAlgorithm = .spectral
         aOut.alwaysCopiesSampleData = false
         guard reader.canAdd(aOut) else { throw ErroApp("Não consegui ler o áudio da edição.") }
         reader.add(aOut)
-        let destino = Nuvem.semColisao(pasta.appendingPathComponent("\(base).m4a"))
-        let writer = try AVAssetWriter(outputURL: destino, fileType: .m4a)
-        let aIn = AVAssetWriterInput(mediaType: .audio, outputSettings: [
-            AVFormatIDKey: kAudioFormatMPEG4AAC, AVNumberOfChannelsKey: 2,
-            AVSampleRateKey: 48000, AVEncoderBitRateKey: 192_000])
+        var volume: (@Sendable (CMSampleBuffer) -> CMSampleBuffer)?
+        if !m.ganhos.isEmpty {
+            let proc = ProcessadorGanho(m.ganhos)
+            volume = { proc.aplicar(em: $0) }
+        }
+        let destino = Nuvem.semColisao(pasta.appendingPathComponent("\(base).\(formato.rawValue)"))
+        if comCodificador {
+            try await ExtratorAudio.codificar(reader, aOut, para: destino, taxa: Int(taxa), canais: canais, o: o, inicio: .zero,
+                                              duracao: m.duracao, cancel: cancel, progresso: progresso, aoLer: volume)
+            return destino
+        }
+        let writer = try AVAssetWriter(outputURL: destino, fileType: formato == .wav ? .wav : .m4a)
+        let aIn = AVAssetWriterInput(mediaType: .audio, outputSettings: formato == .wav ? pcm : [
+            AVFormatIDKey: kAudioFormatMPEG4AAC, AVNumberOfChannelsKey: canais,
+            AVSampleRateKey: 48000, AVEncoderBitRateKey: o.audioKbps * 1000])
         aIn.expectsMediaDataInRealTime = false
         guard writer.canAdd(aIn) else { throw ErroApp("Não consegui preparar o áudio.") }
         writer.add(aIn)
-        let ganhos = m.ganhos
         var ajustes: [Int: @Sendable (CMSampleBuffer) -> CMSampleBuffer] = [:]
-        if !ganhos.isEmpty {
-            let proc = ProcessadorGanho(ganhos)
-            ajustes[0] = { proc.aplicar(em: $0) }
-        }
+        if let volume { ajustes[0] = volume }
         try await Bombeador.bombear(reader: reader, writer: writer, pares: [(aOut, aIn)], inicio: .zero, duracao: m.duracao,
                                     cancel: cancel, progresso: progresso, ajustes: ajustes)
         progresso(1)

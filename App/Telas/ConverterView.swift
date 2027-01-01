@@ -1,12 +1,21 @@
 import SwiftUI
 import AVKit
 
-enum ModoConversor { case unico, lote, video }
+enum ModoConversor { case unico, lote, video, edicao }
 
 /// Ajustes de conversão + a predefinição escolhida (para o lote e cada vídeo dele).
 struct AjusteConversao: Equatable {
     var opcoes: OpcoesConversao
     var selecao: String
+}
+
+/// Uma edição a gravar, para o painel do conversor: a informação vem da linha do tempo, não de um arquivo.
+struct EdicaoAGravar: Equatable {
+    var info: InfoMidia
+    /// A edição inteira, em segundos (a barra do enquadramento anda por ela).
+    var duracao: Double
+    /// "Cada trecho": a duração de cada arquivo. Vazio = sai um arquivo só.
+    var trechos: [Double] = []
 }
 
 /// Converter vídeo/áudio no iPhone (as predefinições do ConversorMidia + as suas).
@@ -17,9 +26,13 @@ struct PainelConverter: View {
     var fechar: () -> Void
     /// .unico: um arquivo (converte daqui). .lote: ajustes gerais de um lote (sem trecho, sem botão).
     /// .video: ajustes de um vídeo dentro do lote (com trecho, sem botão).
+    /// .edicao: como gravar uma edição (sem trecho nem velocidade, que são da linha do tempo, e sem botão).
     var modo: ModoConversor = .unico
     var inicial: AjusteConversao?
     var mudou: ((AjusteConversao) -> Void)?
+    var edicao: EdicaoAGravar?
+    /// Um quadro da edição montada, para ajustar o enquadramento.
+    var quadroEm: ((Double) async -> UIImage?)?
 
     @State private var info: InfoMidia?
     @State private var erro: String?
@@ -33,12 +46,13 @@ struct PainelConverter: View {
     @State private var dataOriginal = Date()
     @State private var editandoEnquadramento = false
     @State private var confirmar: Confirmacao?
+    @State private var comecou = false
 
     private let personalizado = "p:" + PresetConversao.personalizado.rawValue
 
     var body: some View {
         Group {
-            if let info {
+            if let info = edicao?.info ?? info {
                 conteudo(info)
             } else if let erro {
                 Cartao { Label(erro, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.yellow) }
@@ -47,8 +61,13 @@ struct PainelConverter: View {
                     .task { await carregar() }
             }
         }
+        .onAppear {
+            guard edicao != nil, !comecou, let a = inicial else { return }
+            comecou = true
+            o = a.opcoes; selecao = a.selecao
+        }
         .onChange(of: AjusteConversao(opcoes: o, selecao: selecao)) { _, novo in
-            if info != nil { mudou?(novo) }
+            if info != nil || comecou { mudou?(novo) }
         }
     }
 
@@ -79,11 +98,38 @@ struct PainelConverter: View {
         if tag.hasPrefix("s:"), let id = UUID(uuidString: String(tag.dropFirst(2))), let p = meus.preset(id) {
             let trecho = (o.inicio, o.fim), vel = o.velocidade
             o = p.opcoes
+            if let i = edicao?.info ?? info, let e = o.enquadramento { o.enquadramento = e.adaptado(para: i) }
             (o.inicio, o.fim) = trecho
             if o.acao != .semRecodificar && vel != 1 { o.velocidade = vel }
         } else if let p = PresetConversao(rawValue: String(tag.dropFirst(2))) {
             p.aplicar(&o)
             if p == .audio, let info, info.audioAAC { o.formatoAudio = .m4a }
+        }
+        if modo == .edicao { o.inicio = nil; o.fim = nil; o.velocidade = 1; o.legenda = nil }      // são da linha do tempo
+    }
+
+    /// Na edição, "sem recodificar" e "só o áudio" se escolhem em "Gravar", antes deste painel.
+    private func serve(_ a: OpcoesConversao.Acao, _ info: InfoMidia) -> Bool {
+        guard modo == .edicao else { return true }
+        return info.temVideo ? a != .semRecodificar && a != .audio : a == .audio
+    }
+
+    private func presets(_ info: InfoMidia) -> [PresetConversao] {
+        PresetConversao.allCases.filter { p in
+            if p == .personalizado { return true }
+            var x = OpcoesConversao()
+            p.aplicar(&x)
+            return (info.temVideo || p == .audio) && serve(x.acao, info)
+        }
+    }
+
+    /// O que sai: num só arquivo ou, em "Cada trecho", a soma deles.
+    private func estimado(_ info: InfoMidia) -> Int64 {
+        guard let trechos = edicao?.trechos, !trechos.isEmpty else { return PlanoConversao.tamanhoEstimado(info, o) }
+        return trechos.reduce(Int64(0)) { soma, t in
+            var i = info
+            i.duracao = t
+            return soma + PlanoConversao.tamanhoEstimado(i, o)
         }
     }
 
@@ -129,18 +175,20 @@ struct PainelConverter: View {
     }
 
     @ViewBuilder private func conteudo(_ info: InfoMidia) -> some View {
+        let meusAqui = meus.lista.filter { serve($0.opcoes.acao, info) }
         Cartao {
-            Text(info.resumo).font(.subheadline).foregroundStyle(Tema.texto2)
+            Text(modo == .edicao && info.temVideo ? "\(naBarra(info).resumo). O formato vem do primeiro vídeo." : info.resumo)
+                .font(.subheadline).foregroundStyle(Tema.texto2)
         }
 
         Cartao(titulo: "Predefinição", icone: "slider.horizontal.3") {
             Picker("Predefinição", selection: Binding(get: { selecao }, set: { escolher($0) })) {
-                ForEach(PresetConversao.allCases.filter { info.temVideo || $0 == .audio || $0 == .personalizado }) { p in
+                ForEach(presets(info)) { p in
                     Text(p.nome).tag("p:" + p.rawValue)
                 }
-                if !meus.lista.isEmpty {
+                if !meusAqui.isEmpty {
                     Divider()
-                    ForEach(meus.lista) { p in
+                    ForEach(meusAqui) { p in
                         Label(p.nome, systemImage: "star.fill").tag("s:" + p.id.uuidString)
                     }
                 }
@@ -187,9 +235,11 @@ struct PainelConverter: View {
         if info.temVideo && presetEmbutido == .personalizado {
             Cartao(titulo: "Ação", icone: "arrow.triangle.2.circlepath") {
                 Picker("Ação", selection: $o.acao) {
-                    Text("Recodificar o vídeo").tag(OpcoesConversao.Acao.video)
-                    Text("Sem recodificar").tag(OpcoesConversao.Acao.semRecodificar)
-                    Text("Só o áudio").tag(OpcoesConversao.Acao.audio)
+                    Text(modo == .edicao ? "Vídeo" : "Recodificar o vídeo").tag(OpcoesConversao.Acao.video)
+                    if modo != .edicao {
+                        Text("Sem recodificar").tag(OpcoesConversao.Acao.semRecodificar)
+                        Text("Só o áudio").tag(OpcoesConversao.Acao.audio)
+                    }
                     Text("GIF").tag(OpcoesConversao.Acao.gif)
                     Text("WebP animado").tag(OpcoesConversao.Acao.webpAnimado)
                 }
@@ -206,9 +256,11 @@ struct PainelConverter: View {
 
         if o.refazQuadros && info.temVideo { cartaoEnquadramento(info) }
 
-        if o.acao != .semRecodificar { velocidade(info) }
+        if o.acao != .semRecodificar && modo != .edicao { velocidade(info) }
 
-        if modo == .lote {
+        if modo == .edicao {
+            EmptyView()
+        } else if modo == .lote {
             Cartao(titulo: "Trecho", icone: "scissors") {
                 Label("O trecho é ajustado em cada vídeo: toque nele na lista abaixo.", systemImage: "info.circle")
                     .font(.footnote).foregroundStyle(Tema.texto2)
@@ -218,19 +270,7 @@ struct PainelConverter: View {
             PainelTrecho(arquivo: arquivo, info: info, inicio: $o.inicio, fim: $o.fim)
         }
 
-        if saiVideo(info) && !o.animado {
-            Cartao(titulo: "Data e local", icone: "calendar") {
-                Picker("Data", selection: $o.usarDataAtual) {
-                    Text("Manter a do vídeo").tag(false)
-                    Text("Usar agora").tag(true)
-                }
-                .pickerStyle(.segmented)
-                Text(o.usarDataAtual ? "Grava a data e hora da conversão: no Fotos, o vídeo aparece como novo."
-                                     : "Mantém a data em que o vídeo foi gravado: no Fotos, ele vai para o dia original.")
-                    .font(.footnote).foregroundStyle(Tema.texto2)
-                Toggle("Manter a localização (GPS)", isOn: $o.manterLocalizacao)
-            }
-        }
+        if saiVideo(info) && !o.animado { CartaoDataLocal(o: $o) }
         if modo == .unico {
             CartaoNomeSaida(padrao: $padrao, tokens: tokensNome(info), previa: [previaNome(info)], nota: notaNome(info))
         }
@@ -264,8 +304,11 @@ struct PainelConverter: View {
             HStack {
                 Label("Tamanho estimado", systemImage: "internaldrive")
                 Spacer()
-                Text(ByteCountFormatter.string(fromByteCount: PlanoConversao.tamanhoEstimado(info, o), countStyle: .file))
+                Text(ByteCountFormatter.string(fromByteCount: estimado(info), countStyle: .file))
                     .monospacedDigit().fontWeight(.semibold)
+            }
+            if let n = edicao?.trechos.count, n > 1 {
+                Text("A soma dos \(n) arquivos.").font(.footnote).foregroundStyle(Tema.texto2)
             }
             if modo == .unico {
                 BotaoPrincipal(titulo: "Converter", icone: "arrow.triangle.2.circlepath") {
@@ -355,7 +398,7 @@ struct PainelConverter: View {
                 }
                 if !(info.audioAAC && o.copiarAudio) || PlanoConversao.mudaVelocidade(o) {
                     Picker("AAC", selection: ajuste(\.audioKbps)) {
-                        ForEach([128, 160, 192, 256, 320], id: \.self) { Text("\($0) kb/s").tag($0) }
+                        ForEach([64, 96, 128, 160, 192, 256, 320], id: \.self) { Text("\($0) kb/s").tag($0) }
                     }
                 }
             }
@@ -405,10 +448,43 @@ struct PainelConverter: View {
                         .keyboardType(.decimalPad).multilineTextAlignment(.trailing).frame(width: 90)
                     Text("MB")
                 }
-                Text("Uma passagem só: o arquivo fica perto do alvo.").font(.caption).foregroundStyle(Tema.texto2)
+                Text("É o limite do arquivo. Se a gravação sair maior, o app grava de novo com a taxa corrigida (aí demora mais)."
+                     + ((edicao?.trechos.count ?? 0) > 1 ? " O limite vale para cada arquivo." : ""))
+                    .font(.caption).foregroundStyle(Tema.texto2)
+                // no lote o vídeo daqui é só o de referência: cada um tem a sua duração
+                if modo != .lote, let a = PlanoConversao.ajudaDoAlvo(info, o) { ajudaDoAlvo(info, a) }
             }
         }
     }
+
+    /// O limite é pequeno demais para a duração: diz o que melhora e faz num toque.
+    @ViewBuilder private func ajudaDoAlvo(_ info: InfoMidia, _ a: PlanoConversao.AjudaDoAlvo) -> some View {
+        let troca = trocas(a)
+        Label("Para caber em \(mega(o.alvoMB)) MB, a imagem fica abaixo da qualidade Mínima nesta resolução."
+              + (a.basta ? "" : troca.isEmpty ? " Aumente o limite ou encurte o vídeo."
+                                              : " Os ajustes abaixo melhoram, mas não resolvem: aumente o limite ou encurte o vídeo."),
+              systemImage: "exclamationmark.triangle.fill")
+            .font(.footnote).foregroundStyle(.yellow)
+        if !troca.isEmpty {
+            Button("Usar " + troca.formatted(.list(type: .and).locale(Locale(identifier: "pt_BR")))) {
+                o.ladoMenor = a.ladoMenor
+                o.fps = a.fps
+                if let k = a.audioKbps { o.copiarAudio = false; o.audioKbps = k }
+                selecao = personalizado
+            }
+            .buttonStyle(.glass).font(.footnote)
+        }
+    }
+
+    private func trocas(_ a: PlanoConversao.AjudaDoAlvo) -> [String] {
+        var t: [String] = []
+        if a.ladoMenor != o.ladoMenor { t.append("\(a.ladoMenor)p") }
+        if a.fps != o.fps { t.append("\(a.fps) quadros por segundo") }
+        if let k = a.audioKbps { t.append("som a \(k) kb/s") }
+        return t
+    }
+
+    private func mega(_ x: Double) -> String { x.formatted(.number.precision(.fractionLength(0...1)).locale(Locale(identifier: "pt_BR"))) }
 
     // MARK: velocidade
 
@@ -441,7 +517,7 @@ struct PainelConverter: View {
                 }
                 if !(info.audioAAC && o.copiarAudio) || PlanoConversao.mudaVelocidade(o) {
                     Picker("Taxa", selection: ajuste(\.audioKbps)) {
-                        ForEach([128, 160, 192, 256, 320], id: \.self) { Text("\($0) kb/s").tag($0) }
+                        ForEach([64, 96, 128, 160, 192, 256, 320], id: \.self) { Text("\($0) kb/s").tag($0) }
                     }
                 }
             case .mp3:
@@ -511,8 +587,16 @@ struct PainelConverter: View {
                 .font(.footnote).foregroundStyle(Tema.texto2)
         }
         .sheet(isPresented: $editandoEnquadramento) {
-            EditorEnquadramento(arquivo: arquivo, info: info, enquadramento: $o.enquadramento)
+            EditorEnquadramento(arquivo: arquivo, info: naBarra(info), enquadramento: $o.enquadramento, quadroEm: quadroEm)
         }
+    }
+
+    /// Com a duração da edição inteira, mesmo em "Cada trecho" (para o resumo e a barra de tempo do enquadramento).
+    private func naBarra(_ info: InfoMidia) -> InfoMidia {
+        guard let edicao else { return info }
+        var i = info
+        i.duracao = edicao.duracao
+        return i
     }
 
     private func descricaoEnquadramento(_ info: InfoMidia) -> String {
@@ -550,7 +634,7 @@ struct PainelConverter: View {
         }
         if o.animado {
             if PlanoConversao.duracao(info, o) > 15.5 {
-                Label("Animação longa: arquivo grande e demorado para gerar. O ideal é até 15 s (use o Trecho).",
+                Label("Animação longa: arquivo grande e demorado para gerar. O ideal é até 15 s (\(modo == .edicao ? "corte mais na linha do tempo" : "use o Trecho")).",
                       systemImage: "exclamationmark.triangle").font(.footnote).foregroundStyle(.yellow)
             }
             if info.hdr != .sdr {
@@ -562,6 +646,25 @@ struct PainelConverter: View {
                       systemImage: "info.circle").font(.footnote).foregroundStyle(Tema.texto2)
             }
             Label("Sem som; tamanho estimado aproximado.", systemImage: "speaker.slash").font(.footnote).foregroundStyle(Tema.texto2)
+        }
+    }
+}
+
+/// A data e o local que vão no vídeo gravado.
+struct CartaoDataLocal: View {
+    @Binding var o: OpcoesConversao
+
+    var body: some View {
+        Cartao(titulo: "Data e local", icone: "calendar") {
+            Picker("Data", selection: $o.usarDataAtual) {
+                Text("Manter a do vídeo").tag(false)
+                Text("Usar agora").tag(true)
+            }
+            .pickerStyle(.segmented)
+            Text(o.usarDataAtual ? "Grava a data e hora da conversão: no Fotos, o vídeo aparece como novo."
+                                 : "Mantém a data em que o vídeo foi gravado: no Fotos, ele vai para o dia original.")
+                .font(.footnote).foregroundStyle(Tema.texto2)
+            Toggle("Manter a localização (GPS)", isOn: $o.manterLocalizacao)
         }
     }
 }

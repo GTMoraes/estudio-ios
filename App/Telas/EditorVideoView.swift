@@ -11,6 +11,7 @@ struct AberturaEditor: Identifiable {
     var nomes: [String]
     var projeto: ProjetoEdicao? = nil
     var cortarAoAbrir = false          // corte automático: já propõe os cortes ao abrir
+    var escolha = EscolhaGravacao()    // "Editar de novo": como foi gravada da outra vez
 }
 
 struct EditorVideoView: View {
@@ -58,6 +59,7 @@ struct EditorVideoView: View {
     @State private var versaoPrevia = 0
     @State private var aviso: String?
     @State private var gravar = false
+    @State private var escolha: EscolhaGravacao?           // de uma abertura da folha "Gravar" para a outra
     @State private var confirmarSaida = false
     @State private var escolhendoArquivo = false
     @State private var galeria: [PhotosPickerItem] = []
@@ -137,7 +139,8 @@ struct EditorVideoView: View {
                 Text("Espaço de \(String(format: "%.1f", (espacoTocado?.fim ?? 0) - (espacoTocado?.inicio ?? 0))) s: na gravação vira tela preta e silêncio.")
             }
             .sheet(isPresented: $gravar) {
-                FolhaGravarEdicao(fontes: fontes, nomes: nomes, trechos: trechos, soAudio: soAudio) { opcoes, modo, base in
+                FolhaGravarEdicao(fontes: fontes, nomes: nomes, trechos: trechos, soAudio: soAudio,
+                                  escolha: Binding(get: { escolha ?? aberto.escolha }, set: { escolha = $0 })) { opcoes, modo, base in
                     let p = ProjetoEdicao(fontes: fontes.map { $0.lastPathComponent }, trechos: trechos)
                     estudio.gravarEdicao(fontes: fontes, projeto: p, opcoes: opcoes, modo: modo,
                                          titulo: (nomes.first ?? "Edição") + " (editado)", base: base)
@@ -1150,83 +1153,70 @@ struct OndaTrecho: View {
 
 // MARK: - gravar
 
+/// O que foi escolhido em "Gravar edição". Fica com o editor: voltar para acertar um corte não perde os ajustes.
+struct EscolhaGravacao: Equatable {
+    var modo: ModoGravacaoEdicao = .video          // .video, .separados ou .audio
+    var semRegravar = false
+    /// "Um vídeo" e "Cada trecho": começa como sempre foi (HEVC, resolução original, qualidade alta).
+    var video = Self.ajuste(.qualidade)
+    var audio = Self.ajuste(.audio)
+    var nome: String?
+
+    private static func ajuste(_ p: PresetConversao) -> AjusteConversao {
+        var o = OpcoesConversao()
+        p.aplicar(&o)
+        return AjusteConversao(opcoes: o, selecao: "p:" + p.rawValue)
+    }
+
+    init() {}
+
+    /// Da gravação que vai ser editada de novo.
+    init(opcoes: OpcoesConversao?, modo m: ModoGravacaoEdicao?) {
+        modo = m ?? .video
+        if modo == .semRecodificar { modo = .video; semRegravar = true }
+        guard let opcoes else { return }
+        let a = AjusteConversao(opcoes: opcoes, selecao: "p:" + PresetConversao.personalizado.rawValue)
+        if opcoes.acao == .audio { audio = a } else if opcoes.acao != .semRecodificar { video = a }
+    }
+}
+
 struct FolhaGravarEdicao: View {
     @Environment(\.dismiss) private var fechar
     let fontes: [URL]
     let nomes: [String]
     let trechos: [TrechoEdicao]
     var soAudio = false
+    @Binding var escolha: EscolhaGravacao
     var gravar: (OpcoesConversao, ModoGravacaoEdicao, String) -> Void
 
-    @State private var modo: ModoGravacaoEdicao = .video
-    @State private var semRegravar = false
-    @State private var o = OpcoesConversao()
-    @State private var info: InfoMidia?
+    @State private var info: InfoMidia?            // a edição, como o conversor a vê
+    @State private var original: InfoMidia?        // o arquivo do primeiro trecho (para "Sem regravar")
+    @State private var erro: String?
     @State private var base = ""
+    @State private var quadros: QuadrosDaEdicao?
 
+    private var lista: [TrechoEdicao] { ProjetoEdicao.posicionados(trechos) }
+    private var modo: ModoGravacaoEdicao { soAudio ? .audio : escolha.modo }
+    /// Um pedaço só, sem mudar nada, pode ser copiado como está.
     private var podeSemRegravar: Bool {
-        trechos.count == 1 && trechos[0].naLinha < 0.01
+        modo == .video && !escolha.video.opcoes.animado && trechos.count == 1 && trechos[0].naLinha < 0.01
             && abs(trechos[0].velocidade - 1) < 0.001 && abs(trechos[0].volume - 1) < 0.001
     }
-    private var duracao: Double { ProjetoEdicao(fontes: [], trechos: trechos).duracao }
+    private var semRegravar: Bool { escolha.semRegravar && podeSemRegravar }
+    private var opcoes: OpcoesConversao { modo == .audio ? escolha.audio.opcoes : escolha.video.opcoes }
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 16) {
-                    Cartao(titulo: "Gravar", icone: "square.and.arrow.down") {
-                        Picker("Saída", selection: $modo) {
-                            ForEach(soAudio ? [ModoGravacaoEdicao.audio] : [.video, .separados, .audio]) { Text($0.nome).tag($0) }
-                        }
-                        .pickerStyle(.segmented)
-                        Text(textoModo).font(.footnote).foregroundStyle(Tema.texto2)
-                        if modo == .video && podeSemRegravar {
-                            Toggle("Sem regravar (mais rápido, sem perda)", isOn: $semRegravar)
-                            if semRegravar {
-                                Text("O corte cai no quadro-chave mais próximo: pode sobrar ou faltar até 1 a 2 s nas pontas.")
-                                    .font(.footnote).foregroundStyle(.yellow)
-                            }
-                        }
-                    }
-                    if modo != .audio && !(modo == .video && semRegravar && podeSemRegravar) {
-                        Cartao(titulo: "Vídeo", icone: "film") {
-                            Picker("Formato", selection: $o.codec) {
-                                Text("HEVC").tag(OpcoesConversao.Codec.hevc)
-                                Text("H.264").tag(OpcoesConversao.Codec.h264)
-                            }
-                            .pickerStyle(.segmented)
-                            Picker("Resolução", selection: $o.ladoMenor) {
-                                Text("Original").tag(0)
-                                Text("1080p").tag(1080)
-                                Text("720p").tag(720)
-                            }
-                            .pickerStyle(.segmented)
-                            if let info, info.hdr != .sdr {
-                                Toggle("Manter HDR", isOn: Binding(get: { o.saida == .manterHDR && o.codec == .hevc },
-                                                                   set: { o.saida = $0 ? .manterHDR : .sdr }))
-                                    .disabled(o.codec == .h264)
-                            }
-                            VStack(alignment: .leading) {
-                                Text("Qualidade: \(nomeQualidade)").font(.subheadline)
-                                Slider(value: $o.qualidade, in: 0.25...1)
-                            }
-                            if let info {
-                                let (w, h) = dimensoes(info)
-                                Text("\(w)×\(h) · \(formatarDuracao(duracao) ?? "") · o formato vem do primeiro vídeo")
-                                    .font(.footnote).foregroundStyle(Tema.texto2)
-                            }
-                        }
-                    }
+                    cartaoSaida
+                    if semRegravar { cartoesSemRegravar } else { painel }
                     Cartao(titulo: "Nome", icone: "textformat") {
                         TextField("Nome do arquivo", text: $base)
                             .textInputAutocapitalization(.never).autocorrectionDisabled()
                             .padding(12).background(.white.opacity(0.06), in: .rect(cornerRadius: 14))
                     }
-                    BotaoPrincipal(titulo: "Gravar", icone: "checkmark") {
-                        let m: ModoGravacaoEdicao = (modo == .video && semRegravar && podeSemRegravar) ? .semRecodificar : modo
-                        let b = Nuvem.limpar(base.trimmingCharacters(in: .whitespaces))
-                        gravar(o, m, b.isEmpty ? "edicao" : b)
-                    }
+                    BotaoPrincipal(titulo: "Gravar", icone: "checkmark", desativado: info == nil) { confirmar() }
                 }
                 .padding()
             }
@@ -1236,38 +1226,156 @@ struct FolhaGravarEdicao: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Voltar", systemImage: "chevron.left") { fechar() } }
             }
-            .task {
-                if soAudio { modo = .audio }
-                o.ladoMenor = 0
-                o.qualidade = 0.75
-                if base.isEmpty {
-                    let n = ((nomes.first ?? "video") as NSString).deletingPathExtension
-                    base = Nuvem.limpar(n) + "-editado"
+            .task { await carregar() }
+            .onChange(of: base) { _, novo in escolha.nome = novo }
+        }
+    }
+
+    private func carregar() async {
+        if base.isEmpty {
+            let n = ((nomes.first ?? "video") as NSString).deletingPathExtension
+            base = escolha.nome ?? Nuvem.limpar(n) + "-editado"
+        }
+        if quadros == nil { quadros = QuadrosDaEdicao(fontes: fontes, trechos: trechos) }
+        do {
+            let i = try await ConversorEdicao.info(fontes: fontes, trechos: trechos)
+            // o recorte é relativo ao primeiro vídeo, que pode ser outro agora
+            if let e = escolha.video.opcoes.enquadramento { escolha.video.opcoes.enquadramento = e.adaptado(para: i) }
+            info = i                       // por último: o painel lê a escolha uma vez só, quando aparece
+            if let p = lista.first, fontes.indices.contains(p.fonte) { original = try? await InfoMidia.ler(fontes[p.fonte]) }
+        } catch {
+            erro = "Não consegui ler a edição: \((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)"
+        }
+    }
+
+    private func confirmar() {
+        let b = Nuvem.limpar(base.trimmingCharacters(in: .whitespaces))
+        gravar(opcoes, semRegravar ? .semRecodificar : modo, b.isEmpty ? "edicao" : b)
+    }
+
+    // MARK: o que sai
+
+    private var cartaoSaida: some View {
+        Cartao(titulo: "Gravar", icone: "square.and.arrow.down") {
+            if !soAudio {
+                Picker("Saída", selection: $escolha.modo) {
+                    Text(nomeDoUnico).tag(ModoGravacaoEdicao.video)
+                    Text(ModoGravacaoEdicao.separados.nome).tag(ModoGravacaoEdicao.separados)
+                    Text(ModoGravacaoEdicao.audio.nome).tag(ModoGravacaoEdicao.audio)
                 }
-                if let p = trechos.first, fontes.indices.contains(p.fonte) { info = try? await InfoMidia.ler(fontes[p.fonte]) }
+                .pickerStyle(.segmented)
+            }
+            Text(textoModo).font(.footnote).foregroundStyle(Tema.texto2)
+            if podeSemRegravar {
+                Toggle("Sem regravar (mais rápido, sem perda)", isOn: $escolha.semRegravar)
+                if escolha.semRegravar {
+                    Text("O corte cai no quadro-chave mais próximo: pode sobrar ou faltar até 1 a 2 s nas pontas. Sem regravar não dá para mudar tamanho, formato nem enquadramento.")
+                        .font(.footnote).foregroundStyle(.yellow)
+                }
             }
         }
     }
 
-    private var textoModo: String {
-        switch modo {
-        case .video, .semRecodificar:
-            return ProjetoEdicao.temEspacos(trechos)
-                ? "Todos os trechos num vídeo só, como na linha do tempo. Os espaços vazios viram tela preta e silêncio."
-                : "Todos os trechos num vídeo só, como na linha do tempo."
-        case .separados: return "Cada trecho vira um vídeo separado (\(trechos.count) arquivos); os espaços não entram."
-        case .audio: return "Só o som da edição, em M4A (AAC)."
+    private var nomeDoUnico: String {
+        switch escolha.video.opcoes.acao {
+        case .gif: return "Um GIF"
+        case .webpAnimado: return "Um WebP"
+        default: return ModoGravacaoEdicao.video.nome
         }
     }
 
-    private var nomeQualidade: String {
-        o.qualidade >= 0.9 ? "máxima" : o.qualidade >= 0.65 ? "alta" : o.qualidade >= 0.45 ? "média" : "menor arquivo"
+    private var textoModo: String {
+        let espacos = ProjetoEdicao.temEspacos(trechos)
+        switch modo {
+        case .video, .semRecodificar:
+            return "Todos os trechos num arquivo só, como na linha do tempo."
+                + (espacos ? " Os espaços vazios viram tela preta e silêncio." : "")
+        case .separados: return "Cada trecho vira um arquivo separado (\(trechos.count)); os espaços não entram."
+        case .audio:
+            if let info, !info.temAudio { return "Esses trechos não têm som (ou estão todos no mudo)." }
+            return "Só o som da edição" + (espacos ? "; os espaços vazios viram silêncio." : ".")
+        }
     }
 
-    private func dimensoes(_ i: InfoMidia) -> (Int, Int) {
-        var oc = o
-        oc.acao = .video; oc.enquadramento = nil
-        return PlanoConversao.dimensoes(i, oc)
+    // MARK: como sai
+
+    private var edicao: EdicaoAGravar? {
+        guard var i = info else { return nil }
+        let inteira = i.duracao
+        guard modo != .audio else {
+            i.temVideo = false
+            return EdicaoAGravar(info: i, duracao: inteira)
+        }
+        guard modo == .separados else { return EdicaoAGravar(info: i, duracao: inteira) }
+        // a taxa mostrada e o aviso do limite são os do trecho mais comprido, o que fica pior
+        let cada = lista.map { $0.duracao }.filter { $0 > 0.01 }
+        i.duracao = cada.max() ?? inteira
+        return EdicaoAGravar(info: i, duracao: inteira, trechos: cada)
+    }
+
+    @ViewBuilder private var painel: some View {
+        if let edicao, let primeiro = lista.first, fontes.indices.contains(primeiro.fonte) {
+            let som = modo == .audio
+            PainelConverter(arquivo: fontes[primeiro.fonte], nome: nomes.first ?? "", fechar: {}, modo: .edicao,
+                            inicial: som ? escolha.audio : escolha.video,
+                            mudou: { a in if som { escolha.audio = a } else { escolha.video = a } },
+                            edicao: edicao, quadroEm: { t in await quadros?.quadro(em: t) })
+                .id(som)
+        } else if let erro {
+            Cartao { Label(erro, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.yellow) }
+        } else {
+            Cartao { HStack { ProgressView(); Text("Lendo a edição…") } }
+        }
+    }
+
+    @ViewBuilder private var cartoesSemRegravar: some View {
+        CartaoDataLocal(o: $escolha.video.opcoes)
+        if let original, let t = trechos.first {
+            Cartao {
+                Text(original.resumo).font(.subheadline).foregroundStyle(Tema.texto2)
+                HStack {
+                    Label("Tamanho estimado", systemImage: "internaldrive")
+                    Spacer()
+                    Text(ByteCountFormatter.string(fromByteCount: Self.copiado(original, t), countStyle: .file))
+                        .monospacedDigit().fontWeight(.semibold)
+                }
+            }
+        }
+    }
+
+    private static func copiado(_ info: InfoMidia, _ t: TrechoEdicao) -> Int64 {
+        var o = OpcoesConversao()
+        o.acao = .semRecodificar; o.inicio = t.inicio; o.fim = t.fim
+        return PlanoConversao.tamanhoEstimado(info, o)
+    }
+}
+
+/// Os quadros da edição montada (no tamanho do primeiro vídeo), para ajustar o enquadramento em cima do que vai ser gravado.
+actor QuadrosDaEdicao {
+    private let fontes: [URL]
+    private let trechos: [TrechoEdicao]
+    private var gerador: AVAssetImageGenerator?
+
+    init(fontes: [URL], trechos: [TrechoEdicao]) {
+        self.fontes = fontes
+        self.trechos = trechos
+    }
+
+    func quadro(em t: Double) async -> UIImage? {
+        if gerador == nil {
+            guard let p = ProjetoEdicao.posicionados(trechos).first, fontes.indices.contains(p.fonte),
+                  let tam = try? await MontagemEdicao.tamanhoExibicao(AVURLAsset(url: fontes[p.fonte])) else { return nil }
+            let tela = CGSize(width: max(2, (tam.width / 2).rounded() * 2), height: max(2, (tam.height / 2).rounded() * 2))
+            guard let m = try? await MontagemEdicao.montar(fontes: fontes, trechos: trechos, tela: tela, fps: 30, cor: nil) else { return nil }
+            let g = AVAssetImageGenerator(asset: m.composicao)
+            g.videoComposition = m.videoComposition
+            let tol = CMTime(seconds: 0.1, preferredTimescale: 600)
+            g.requestedTimeToleranceBefore = tol
+            g.requestedTimeToleranceAfter = tol
+            gerador = g
+        }
+        guard let r = try? await gerador?.image(at: CMTime(seconds: t, preferredTimescale: 600)) else { return nil }
+        return UIImage(cgImage: r.image)
     }
 }
 
